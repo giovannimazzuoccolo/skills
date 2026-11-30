@@ -8,7 +8,7 @@ Small, sharp skills that help AI coding agents think before they build—and fin
 | --- | --- |
 | 🚿 [`cold-shower`](skills/cold-shower/SKILL.md) | A quick reality check before you build: is it worth the maintenance? |
 | 📎 [`what-macgyver-will-do`](skills/what-macgyver-will-do/SKILL.md) | Turns dead ends into next steps using what you already have. |
-| 🧠⚡ [`neuralyzer`](skills/neuralyzer/SKILL.md) | Genuinely resets supported agent sessions with a clean, verified memory. |
+| 🧠⚡ [`neuralyzer`](skills/neuralyzer/SKILL.md) | Builds a replacement memory for your review, then genuinely resets supported agent sessions after approval. |
 
 ## ⚡ Install
 

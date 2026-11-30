@@ -2,7 +2,9 @@
 
 Forget the conversation. Keep the context that matters.
 
-Neuralyzer is a Men in Black–inspired Agent Skill that genuinely restarts a supported coding harness with a clean, verified project memory.
+Neuralyzer is a Men in Black–inspired Agent Skill. It automatically builds a replacement project memory, lets you review and edit it, and performs a genuine session restart only after you confirm the exact memory.
+
+This is not conversation compaction. The old session is terminated only after approval, and the fresh agent starts with only the approved memory.
 
 ## Install
 
@@ -49,15 +51,34 @@ On Windows, invoke the script with `py -3` if needed.
 
 ## What happens
 
-1. The skill extracts current project reality.
-2. It verifies important claims with read-only checks.
-3. It writes a clean memory using the eight-section template.
-4. It validates the memory and arms the supervisor.
-5. The supervisor gracefully stops the old harness process.
-6. A fresh harness starts with only the memory-file prompt.
+1. **Analyse:** the skill inspects the conversation and project using read-only checks.
+2. **Construct:** it automatically writes a complete eight-section replacement memory.
+3. **Propose:** it saves the draft without resetting anything.
+4. **Review:** it shows you the complete memory and asks for explicit approval or edits.
+5. **Revise:** if you ask for changes, it updates the proposal and presents it again.
+6. **Confirm:** only your explicit approval of the exact draft arms the reset.
+7. **Flash:** the supervisor gracefully terminates the old harness and starts a fresh one.
+8. **Rebirth:** the new agent reads only the approved memory file.
 
 ```text
 ⚡ NEURALYZED — fresh session, clean memory
+```
+
+You can cancel at any point before approval. The old session stays running and the draft is removed.
+
+## Manual draft commands
+
+The skill normally runs these for you:
+
+```bash
+# Save a proposal without resetting
+neuralyzer propose --memory ./memory.md
+
+# Approve the exact draft and arm the reset
+neuralyzer approve --draft <draft-id>
+
+# Cancel without touching the current session
+neuralyzer cancel --draft <draft-id>
 ```
 
 ## Safety
@@ -65,9 +86,11 @@ On Windows, invoke the script with `py -3` if needed.
 - Original session history is preserved.
 - Project files are never modified.
 - Active background work blocks reset.
-- Unsupervised sessions return `NEURALYZER_RESET_UNAVAILABLE`.
+- Approval is mandatory; proposals never reset automatically.
+- Unsupervised sessions preserve a draft in the OS temporary directory but return `NEURALYZER_RESET_UNAVAILABLE` on approval.
 - Unsupported harnesses return `NEURALYZER_UNSUPPORTED_HARNESS`.
 - Memory never passes through command-line arguments.
+- Failed resets preserve the draft and approved snapshot.
 
 ## Layout
 

@@ -880,6 +880,37 @@ class SkillContentTests(unittest.TestCase):
             text,
         )
 
+    def test_skill_describes_mandatory_approval_workflow(self):
+        text = (self.skill_dir / "SKILL.md").read_text()
+        for phrase in (
+            "Automatically construct",
+            "Present the complete",
+            "explicit approval",
+            "modify",
+            "cancel",
+            "Never reset automatically",
+            "genuine fresh session",
+            "not conversation compaction",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, text)
+        self.assertNotIn("neuralyzer request", text)
+
+    def test_skill_readme_describes_mandatory_approval_workflow(self):
+        text = (self.skill_dir / "README.md").read_text()
+        for phrase in (
+            "automatically",
+            "review",
+            "confirm",
+            "edit",
+            "cancel",
+            "genuine session restart",
+            "not conversation compaction",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, text)
+        self.assertNotIn("neuralyzer request", text)
+
 
 if __name__ == "__main__":
     unittest.main()
