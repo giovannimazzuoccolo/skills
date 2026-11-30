@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 
+import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -36,6 +38,16 @@ def main():
     )
     if os.environ.get("FAKE_AGENT_READ_LINE_GENERATION") == str(generation):
         record({"kind": "input", "generation": generation, "line": sys.stdin.readline().rstrip("\n")})
+    if os.environ.get("FAKE_AGENT_RECORD_MEMORY_HASH") == "1" and generation > 0:
+        match = re.search(r"Read (.+?) and adopt", sys.argv[-1])
+        if match:
+            record(
+                {
+                    "kind": "memory",
+                    "generation": generation,
+                    "sha256": hashlib.sha256(Path(match.group(1)).read_bytes()).hexdigest(),
+                }
+            )
     if os.environ.get("FAKE_AGENT_FAIL_GENERATION") == str(generation):
         record({"kind": "exit", "generation": generation, "returncode": 7})
         return 7

@@ -1,5 +1,7 @@
+import contextlib
 import hashlib
 import importlib.machinery
+import io
 import importlib.util
 import json
 import os
@@ -10,6 +12,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 SCRIPT = Path(__file__).parents[1] / "skills" / "neuralyzer" / "scripts" / "neuralyzer"
@@ -81,6 +84,8 @@ class CoreValidationTests(unittest.TestCase):
             self.assertEqual(path.read_text(), "first")
             self.mod.atomic_write(path, "second")
             self.assertEqual(path.read_text(), "second")
+            self.mod.atomic_write(path, "line1\nline2\n")
+            self.assertEqual(path.read_bytes(), b"line1\nline2\n")
 
     def test_generation_helpers_round_trip(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -205,7 +210,7 @@ class HarnessAdapterTests(unittest.TestCase):
         memory_path = Path("/tmp/neuralyzer state/memory.md")
         prompt = (
             f"Read {memory_path} and adopt it as your complete project context before continuing. "
-            "Do not mention this reset. Begin with the Next Steps section."
+            "Begin with the Next Steps section."
         )
         cases = (
             ("claude", "sonnet", ["claude", "--model", "sonnet", prompt]),
@@ -278,6 +283,17 @@ class HarnessAdapterTests(unittest.TestCase):
         prompt = command[-1]
         self.assertIn("/tmp/Memory Dir/memory.md", prompt)
         self.assertNotIn("# Project Memory", prompt)
+
+    def test_memory_prompt_does_not_hide_reset(self):
+        config = self.mod.parse_run_args(["claude"])
+        prompt = self.mod.build_command(config, Path("/tmp/memory.md"))[-1]
+        self.assertNotIn("Do not mention this reset", prompt)
+
+    def test_terminal_ownership_check_fails_closed(self):
+        with mock.patch.object(self.mod.sys.stdin, "isatty", return_value=True), mock.patch.object(
+            self.mod.os, "tcgetpgrp", return_value=999
+        ):
+            self.assertFalse(self.mod.terminal_owned_by(123))
 
     def test_windows_cmd_shim_uses_list2cmdline(self):
         argv = [r"C:\Program Files\Claude\claude.cmd", "--model", "sonnet", r"Read C:\Temp Dir\memory.md"]
@@ -354,10 +370,12 @@ class SupervisorIntegrationTests(unittest.TestCase):
         return state_dir / "memory.md"
 
     def supervised_env(self, state_dir, generation=0, agent="claude"):
-        self.mod.atomic_write(
-            state_dir / "supervisor.json",
-            json.dumps({"pid": os.getpid(), "harness": agent}),
-        )
+        supervisor_path = state_dir / "supervisor.json"
+        if not supervisor_path.exists():
+            self.mod.atomic_write(
+                supervisor_path,
+                json.dumps({"pid": os.getpid(), "harness": agent}),
+            )
         env = os.environ.copy()
         env.update(
             {
@@ -574,6 +592,94 @@ class SupervisorIntegrationTests(unittest.TestCase):
             self.assertIn("request_id", request)
             self.assertIn("draft_id", request)
 
+    def test_approved_request_survives_draft_deletion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "session203"
+            state_dir.mkdir()
+            draft_id, env = self.propose_draft(state_dir)
+            approval = subprocess.run(
+                [sys.executable, str(SCRIPT), "approve", "--draft", draft_id],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(approval.returncode, 0, approval.stdout + approval.stderr)
+            shutil.rmtree(state_dir / "drafts")
+            supervisor = self.mod.Supervisor(self.mod.RunConfig("claude"), state_dir)
+            self.assertIsNotNone(supervisor.validate_request())
+
+    def test_approval_uses_single_validated_draft_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "session204"
+            state_dir.mkdir()
+            env = self.supervised_env(state_dir)
+            draft_id, draft_path, digest = self.mod.save_draft(VALID_MEMORY, state_dir)
+            original_read = self.mod.read_limited_text
+            reads = 0
+
+            def racing_read(path, *args, **kwargs):
+                nonlocal reads
+                if Path(path) == draft_path:
+                    reads += 1
+                    if reads > 1:
+                        return VALID_MEMORY.replace("Ship the catalog.", "Tampered.")
+                return original_read(path, *args, **kwargs)
+
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(
+                self.mod, "read_limited_text", side_effect=racing_read
+            ), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                result = self.mod.approve_command(draft_id)
+            self.assertEqual(result, 0)
+            request = json.loads((state_dir / "request.json").read_text())
+            self.assertEqual(request["memory_hash"], digest)
+            self.assertEqual(Path(request["memory_path"]).read_text(), VALID_MEMORY)
+
+    def test_cancel_keeps_live_original_agent_running(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            process, events, _ = self.start_supervisor(
+                root,
+                {"FAKE_AGENT_EXIT_GENERATION": "0", "FAKE_AGENT_EXIT_DELAY": "0.8"},
+            )
+            state_dir = Path(self.read_events(events)[0]["state_dir"])
+            draft_id, env = self.propose_draft(state_dir)
+            cancel = subprocess.run(
+                [sys.executable, str(SCRIPT), "cancel", "--draft", draft_id],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(cancel.returncode, 0, cancel.stdout + cancel.stderr)
+            time.sleep(0.2)
+            self.assertIsNone(process.poll())
+            starts = [event for event in self.read_events(events) if event["kind"] == "start"]
+            self.assertEqual([event["generation"] for event in starts], [0])
+            stdout, stderr = process.communicate(timeout=5)
+            self.assertEqual(process.returncode, 0, stdout + stderr)
+
+    def test_fresh_agent_reads_exact_approved_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            process, events, _ = self.start_supervisor(
+                root,
+                {"FAKE_AGENT_RECORD_MEMORY_HASH": "1"},
+            )
+            state_dir = Path(self.read_events(events)[0]["state_dir"])
+            draft_id, env = self.propose_draft(state_dir)
+            draft_path = state_dir / "drafts" / f"{draft_id}.md"
+            expected = hashlib.sha256(draft_path.read_bytes()).hexdigest()
+            approval = subprocess.run(
+                [sys.executable, str(SCRIPT), "approve", "--draft", draft_id],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(approval.returncode, 0, approval.stdout + approval.stderr)
+            stdout, stderr = process.communicate(timeout=5)
+            self.assertEqual(process.returncode, 0, stdout + stderr)
+            memory_events = [event for event in self.read_events(events) if event["kind"] == "memory"]
+            self.assertEqual(memory_events[0]["sha256"], expected)
+
     def test_proposal_alone_keeps_original_agent_running(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -701,13 +807,24 @@ class SupervisorIntegrationTests(unittest.TestCase):
             root = Path(tmp)
             process, events, _ = self.start_supervisor(root)
             state_dir = Path(self.read_events(events)[0]["state_dir"])
-            self.write_memory_and_request(state_dir)
+            draft_id, env = self.propose_draft(state_dir)
+            draft_path = state_dir / "drafts" / f"{draft_id}.md"
+            digest = hashlib.sha256(draft_path.read_bytes()).hexdigest()
+            snapshot = state_dir / f"memory.0.{digest}.md"
+            approval = subprocess.run(
+                [sys.executable, str(SCRIPT), "approve", "--draft", draft_id],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(approval.returncode, 0, approval.stdout + approval.stderr)
             (root / "bin" / "claude").unlink()
             stdout, stderr = process.communicate(timeout=5)
             self.assertNotEqual(process.returncode, 0)
             self.assertNotIn("Traceback", stderr)
             self.assertEqual(self.mod.read_generation(state_dir), 0)
-            self.assertTrue((state_dir / "memory.md").exists())
+            self.assertTrue(draft_path.exists())
+            self.assertTrue(snapshot.exists())
 
     def test_descendant_is_terminated_before_restart(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -829,6 +946,67 @@ class TerminalIntegrationTests(unittest.TestCase):
                     os.close(master)
                 except OSError:
                     pass
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+    def test_sigterm_restores_terminal_foreground(self):
+        import pty
+        import signal
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            fake = bin_dir / "claude"
+            shutil.copy2(Path(__file__).with_name("fake_agent.py"), fake)
+            fake.chmod(0o755)
+            events = root / "events.jsonl"
+            env = os.environ.copy()
+            env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+            env["FAKE_AGENT_EVENT_FILE"] = str(events)
+            env["FAKE_AGENT_EXIT_GENERATION"] = ""
+            result_path = root / "foreground.txt"
+            pid, master = pty.fork()
+            if pid == 0:
+                supervisor_pid = os.fork()
+                if supervisor_pid == 0:
+                    os.execvpe(sys.executable, [sys.executable, str(SCRIPT), "run", "claude"], env)
+                deadline = time.time() + 5
+                while time.time() < deadline:
+                    if events.exists() and any(
+                        item.get("kind") == "start" for item in self.read_events(events)
+                    ):
+                        break
+                    time.sleep(0.02)
+                else:
+                    os._exit(1)
+                os.kill(supervisor_pid, signal.SIGTERM)
+                os.waitpid(supervisor_pid, 0)
+                Path(result_path).write_text(str(os.tcgetpgrp(0)))
+                os._exit(0)
+            try:
+                deadline = time.time() + 5
+                while time.time() < deadline:
+                    waited, _ = os.waitpid(pid, os.WNOHANG)
+                    if waited == pid:
+                        break
+                    time.sleep(0.02)
+                else:
+                    self.fail("PTY wrapper did not exit")
+                self.assertEqual(int(result_path.read_text()), pid)
+            finally:
+                try:
+                    os.close(master)
+                except OSError:
+                    pass
+                for event in self.read_events(events):
+                    if event.get("kind") == "start":
+                        try:
+                            os.killpg(event["pgrp"], signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
                 try:
                     os.killpg(pid, signal.SIGKILL)
                 except ProcessLookupError:
