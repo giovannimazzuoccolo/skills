@@ -90,6 +90,112 @@ class CoreValidationTests(unittest.TestCase):
             self.assertEqual(self.mod.read_generation(state_dir), 3)
 
 
+class DraftLifecycleTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load_neuralyzer()
+
+    def env_for(self, state_dir, generation=0, supervised=True):
+        self.mod.atomic_write(
+            state_dir / "supervisor.json",
+            json.dumps({"pid": os.getpid(), "harness": "claude"}),
+        )
+        env = os.environ.copy()
+        if supervised:
+            env.update(
+                {
+                    "NEURALYZER_SUPERVISED": "1",
+                    "NEURALYZER_STATE_DIR": str(state_dir),
+                    "NEURALYZER_SESSION_ID": state_dir.name,
+                    "NEURALYZER_AGENT": "claude",
+                    "NEURALYZER_GENERATION": str(generation),
+                }
+            )
+        else:
+            env.pop("NEURALYZER_SUPERVISED", None)
+            env.pop("NEURALYZER_STATE_DIR", None)
+        return env
+
+    def propose(self, state_dir, text=VALID_MEMORY, supervised=True):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), "propose", "--memory", "-"],
+            input=text,
+            env=self.env_for(state_dir, supervised=supervised),
+            capture_output=True,
+            text=True,
+        )
+
+    def draft_id(self, result):
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        prefix = "NEURALYZER_DRAFT_CREATED "
+        self.assertTrue(result.stdout.startswith(prefix), result.stdout)
+        return result.stdout.strip().split()[1]
+
+    def test_propose_creates_draft_without_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "session100"
+            state_dir.mkdir()
+            result = self.propose(state_dir)
+            draft_id = self.draft_id(result)
+            self.assertTrue((state_dir / "drafts" / f"{draft_id}.md").exists())
+            self.assertFalse((state_dir / "request.json").exists())
+
+    def test_second_proposal_is_distinct_and_not_approval(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "session101"
+            state_dir.mkdir()
+            first = self.draft_id(self.propose(state_dir))
+            second = self.draft_id(self.propose(state_dir, VALID_MEMORY.replace("Ship the catalog.", "Ship v2.")))
+            self.assertNotEqual(first, second)
+            self.assertFalse((state_dir / "request.json").exists())
+
+    def test_cancel_removes_draft_without_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "session102"
+            state_dir.mkdir()
+            draft_id = self.draft_id(self.propose(state_dir))
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "cancel", "--draft", draft_id],
+                env=self.env_for(state_dir),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertFalse((state_dir / "drafts" / f"{draft_id}.md").exists())
+            self.assertFalse((state_dir / "request.json").exists())
+
+    def test_unsupervised_propose_preserves_draft_and_approve_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "session103"
+            state_dir.mkdir()
+            result = self.propose(state_dir, supervised=False)
+            draft_id = self.draft_id(result)
+            draft_path = Path(tempfile.gettempdir()) / "neuralyzer-drafts" / f"{draft_id}.md"
+            self.assertTrue(draft_path.exists())
+            approve = subprocess.run(
+                [sys.executable, str(SCRIPT), "approve", "--draft", draft_id],
+                env=self.env_for(state_dir, supervised=False),
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(approve.returncode, 0)
+            self.assertIn("NEURALYZER_RESET_UNAVAILABLE", approve.stderr)
+            self.assertFalse((state_dir / "request.json").exists())
+            draft_path.unlink(missing_ok=True)
+            (draft_path.with_suffix(".json")).unlink(missing_ok=True)
+
+    def test_invalid_proposal_preserves_existing_valid_draft(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "session104"
+            state_dir.mkdir()
+            draft_id = self.draft_id(self.propose(state_dir))
+            draft_path = state_dir / "drafts" / f"{draft_id}.md"
+            before = draft_path.read_text()
+            invalid = self.propose(state_dir, "# Project Memory\n\n## Objective\nBroken")
+            self.assertNotEqual(invalid.returncode, 0)
+            self.assertEqual(draft_path.read_text(), before)
+
+
 class HarnessAdapterTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -225,16 +331,24 @@ class SupervisorIntegrationTests(unittest.TestCase):
         return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
     def write_memory_and_request(self, state_dir, generation=0):
-        memory_path = state_dir / "memory.md"
-        result = subprocess.run(
-            [sys.executable, str(SCRIPT), "request", "--memory", "-"],
+        env = self.supervised_env(state_dir, generation)
+        proposal = subprocess.run(
+            [sys.executable, str(SCRIPT), "propose", "--memory", "-"],
             input=VALID_MEMORY,
-            env=self.supervised_env(state_dir, generation),
+            env=env,
             capture_output=True,
             text=True,
         )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        return memory_path
+        self.assertEqual(proposal.returncode, 0, proposal.stdout + proposal.stderr)
+        draft_id = proposal.stdout.strip().split()[1]
+        approval = subprocess.run(
+            [sys.executable, str(SCRIPT), "approve", "--draft", draft_id],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(approval.returncode, 0, approval.stdout + approval.stderr)
+        return state_dir / "memory.md"
 
     def supervised_env(self, state_dir, generation=0, agent="claude"):
         self.mod.atomic_write(
@@ -305,16 +419,23 @@ class SupervisorIntegrationTests(unittest.TestCase):
             self.assertEqual(self.mod.read_generation(state_dir), 0)
             self.assertTrue(memory_path.exists())
 
-    def test_request_command_writes_valid_handshake(self):
+    def test_approve_command_writes_valid_handshake(self):
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp) / "session123"
             state_dir.mkdir()
             self.mod.write_generation(state_dir, 2)
-            memory_path = state_dir / "memory.md"
-            self.mod.atomic_write(memory_path, VALID_MEMORY)
             env = self.supervised_env(state_dir, 2)
+            proposal = subprocess.run(
+                [sys.executable, str(SCRIPT), "propose", "--memory", "-"],
+                input=VALID_MEMORY,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proposal.returncode, 0, proposal.stdout + proposal.stderr)
+            draft_id = proposal.stdout.strip().split()[1]
             result = subprocess.run(
-                [sys.executable, str(SCRIPT), "request", "--memory", str(memory_path)],
+                [sys.executable, str(SCRIPT), "approve", "--draft", draft_id],
                 env=env,
                 capture_output=True,
                 text=True,
@@ -324,71 +445,103 @@ class SupervisorIntegrationTests(unittest.TestCase):
             self.assertEqual(request["generation"], 2)
             self.assertEqual(request["session_id"], state_dir.name)
             self.assertTrue(request["safe_to_reset"])
+            self.assertTrue(request["approved"])
+            self.assertEqual(request["draft_id"], draft_id)
 
-    def test_request_command_accepts_memory_from_stdin(self):
+    def test_propose_command_accepts_memory_from_stdin(self):
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp) / "session456"
             state_dir.mkdir()
             env = self.supervised_env(state_dir)
             result = subprocess.run(
-                [sys.executable, str(SCRIPT), "request", "--memory", "-"],
+                [sys.executable, str(SCRIPT), "propose", "--memory", "-"],
                 input=VALID_MEMORY,
                 env=env,
                 capture_output=True,
                 text=True,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertEqual((state_dir / "memory.md").read_text(), VALID_MEMORY)
-            self.assertTrue((state_dir / "request.json").exists())
+            draft_id = result.stdout.strip().split()[1]
+            self.assertEqual((state_dir / "drafts" / f"{draft_id}.md").read_text(), VALID_MEMORY)
+            self.assertFalse((state_dir / "request.json").exists())
 
-    def test_unsupervised_request_is_rejected_before_writing(self):
+    def test_unsupervised_approve_is_rejected_before_writing(self):
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp) / "session789"
             state_dir.mkdir()
             env = os.environ.copy()
-            env["NEURALYZER_STATE_DIR"] = str(state_dir)
-            result = subprocess.run(
-                [sys.executable, str(SCRIPT), "request", "--memory", "-"],
+            env.pop("NEURALYZER_SUPERVISED", None)
+            env.pop("NEURALYZER_STATE_DIR", None)
+            proposal = subprocess.run(
+                [sys.executable, str(SCRIPT), "propose", "--memory", "-"],
                 input=VALID_MEMORY,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proposal.returncode, 0, proposal.stdout + proposal.stderr)
+            draft_id = proposal.stdout.strip().split()[1]
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "approve", "--draft", draft_id],
                 env=env,
                 capture_output=True,
                 text=True,
             )
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("NEURALYZER_RESET_UNAVAILABLE", result.stderr)
-            self.assertFalse((state_dir / "memory.md").exists())
             self.assertFalse((state_dir / "request.json").exists())
+            draft_path = Path(tempfile.gettempdir()) / "neuralyzer-drafts" / f"{draft_id}.md"
+            draft_path.unlink(missing_ok=True)
+            draft_path.with_suffix(".json").unlink(missing_ok=True)
 
-    def test_invalid_stdin_preserves_previous_valid_memory(self):
+    def test_invalid_proposal_preserves_previous_valid_memory(self):
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp) / "session790"
             state_dir.mkdir()
-            memory_path = state_dir / "memory.md"
-            self.mod.atomic_write(memory_path, VALID_MEMORY)
+            env = self.supervised_env(state_dir)
+            valid = subprocess.run(
+                [sys.executable, str(SCRIPT), "propose", "--memory", "-"],
+                input=VALID_MEMORY,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(valid.returncode, 0, valid.stdout + valid.stderr)
+            draft_id = valid.stdout.strip().split()[1]
+            draft_path = state_dir / "drafts" / f"{draft_id}.md"
             result = subprocess.run(
-                [sys.executable, str(SCRIPT), "request", "--memory", "-"],
+                [sys.executable, str(SCRIPT), "propose", "--memory", "-"],
                 input="# Project Memory\n\n## Objective\nBroken",
-                env=self.supervised_env(state_dir),
+                env=env,
                 capture_output=True,
                 text=True,
             )
             self.assertNotEqual(result.returncode, 0)
-            self.assertEqual(memory_path.read_text(), VALID_MEMORY)
+            self.assertEqual(draft_path.read_text(), VALID_MEMORY)
             self.assertFalse((state_dir / "request.json").exists())
 
-    def test_duplicate_request_is_rejected(self):
+    def test_duplicate_approval_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp) / "session791"
             state_dir.mkdir()
             env = self.supervised_env(state_dir)
-            command = [sys.executable, str(SCRIPT), "request", "--memory", "-"]
-            first = subprocess.run(command, input=VALID_MEMORY, env=env, capture_output=True, text=True)
-            second = subprocess.run(command, input=VALID_MEMORY, env=env, capture_output=True, text=True)
+            proposal = subprocess.run(
+                [sys.executable, str(SCRIPT), "propose", "--memory", "-"],
+                input=VALID_MEMORY,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proposal.returncode, 0, proposal.stdout + proposal.stderr)
+            draft_id = proposal.stdout.strip().split()[1]
+            command = [sys.executable, str(SCRIPT), "approve", "--draft", draft_id]
+            first = subprocess.run(command, env=env, capture_output=True, text=True)
+            second = subprocess.run(command, env=env, capture_output=True, text=True)
             self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
             self.assertNotEqual(second.returncode, 0)
             self.assertIn("IN_FLIGHT", second.stderr)
 
-    def test_request_uses_immutable_snapshot_and_hash(self):
+    def test_approval_uses_immutable_snapshot_and_hash(self):
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp) / "session792"
             state_dir.mkdir()
@@ -403,6 +556,7 @@ class SupervisorIntegrationTests(unittest.TestCase):
             )
             self.assertIn("created_at", request)
             self.assertIn("request_id", request)
+            self.assertIn("draft_id", request)
 
     def test_malformed_request_is_ignored_without_crashing(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -587,7 +587,84 @@ def validate_supervision() -> Path:
     return state_dir
 
 
-def request_command(memory_value: str) -> int:
+def read_memory_input(memory_value: str) -> str:
+    if memory_value == "-":
+        data = sys.stdin.buffer.read(MAX_MEMORY_BYTES + 1)
+        if len(data) > MAX_MEMORY_BYTES:
+            raise NeuralyzerError("Memory exceeds the 64 KiB limit")
+        return data.decode("utf-8")
+    return read_limited_text(Path(memory_value))
+
+
+def supervised_state_dir() -> Path | None:
+    if os.environ.get("NEURALYZER_SUPERVISED") == "1" and os.environ.get("NEURALYZER_STATE_DIR"):
+        return Path(os.environ["NEURALYZER_STATE_DIR"])
+    return None
+
+
+def draft_root(state_dir: Path | None) -> Path:
+    if state_dir is not None:
+        return state_dir / "drafts"
+    return Path(tempfile.gettempdir()) / "neuralyzer-drafts"
+
+
+def save_draft(text: str, state_dir: Path | None) -> tuple[str, Path, str]:
+    draft_id = uuid.uuid4().hex
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    root = draft_root(state_dir)
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = root / f"{draft_id}.md"
+    atomic_write(path, text)
+    metadata = {
+        "draft_id": draft_id,
+        "created_at": time.time(),
+        "session_id": state_dir.name if state_dir else None,
+        "generation": read_generation(state_dir) if state_dir else None,
+        "memory_hash": digest,
+    }
+    atomic_write(root / f"{draft_id}.json", json.dumps(metadata, indent=2) + "\n")
+    return draft_id, path, digest
+
+
+def load_draft(draft_id: str, state_dir: Path | None) -> tuple[Path, dict]:
+    if not re.fullmatch(r"[0-9a-f]{32}", draft_id):
+        raise NeuralyzerError("NEURALYZER_INVALID_DRAFT")
+    root = draft_root(state_dir)
+    path = root / f"{draft_id}.md"
+    metadata_path = root / f"{draft_id}.json"
+    try:
+        text = read_limited_text(path)
+        metadata = json.loads(read_limited_text(metadata_path, 4096))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, NeuralyzerError) as exc:
+        raise NeuralyzerError("NEURALYZER_DRAFT_NOT_FOUND") from exc
+    if not isinstance(metadata, dict) or metadata.get("draft_id") != draft_id:
+        raise NeuralyzerError("NEURALYZER_DRAFT_NOT_FOUND")
+    if hashlib.sha256(text.encode("utf-8")).hexdigest() != metadata.get("memory_hash"):
+        raise NeuralyzerError("NEURALYZER_DRAFT_HASH_MISMATCH")
+    errors = validate_memory(text)
+    if errors:
+        raise NeuralyzerError("NEURALYZER_DRAFT_INVALID: " + "; ".join(errors))
+    return path, metadata
+
+
+def propose_command(memory_value: str) -> int:
+    state_dir = supervised_state_dir()
+    try:
+        text = read_memory_input(memory_value)
+    except (OSError, UnicodeDecodeError, NeuralyzerError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    errors = validate_memory(text)
+    if errors:
+        for error in errors:
+            print(error, file=sys.stderr)
+        return 1
+    draft_id, _, digest = save_draft(text, state_dir)
+    print(f"NEURALYZER_DRAFT_CREATED {draft_id} {digest}")
+    return 0
+
+
+def approve_command(draft_id: str) -> int:
     try:
         state_dir = validate_supervision()
     except NeuralyzerError as exc:
@@ -597,31 +674,25 @@ def request_command(memory_value: str) -> int:
         print("NEURALYZER_REQUEST_IN_FLIGHT", file=sys.stderr)
         return 1
     try:
-        if memory_value == "-":
-            data = sys.stdin.buffer.read(MAX_MEMORY_BYTES + 1)
-            if len(data) > MAX_MEMORY_BYTES:
-                raise NeuralyzerError("Memory exceeds the 64 KiB limit")
-            text = data.decode("utf-8")
-        else:
-            text = read_limited_text(Path(memory_value))
-    except (OSError, UnicodeDecodeError, NeuralyzerError) as exc:
+        draft_path, metadata = load_draft(draft_id, state_dir)
+        text = read_limited_text(draft_path)
+    except NeuralyzerError as exc:
         print(str(exc), file=sys.stderr)
+        return exc.code
+    if metadata.get("session_id") != state_dir.name or metadata.get("generation") != read_generation(state_dir):
+        print("NEURALYZER_DRAFT_STALE", file=sys.stderr)
         return 1
-    errors = validate_memory(text)
-    if errors:
-        for error in errors:
-            print(error, file=sys.stderr)
-        return 1
-    generation = read_generation(state_dir)
     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    snapshot = state_dir / f"memory.{generation}.{digest}.md"
+    snapshot = state_dir / f"memory.{read_generation(state_dir)}.{digest}.md"
     atomic_write(snapshot, text)
     atomic_write(state_dir / "memory.md", text)
     request = {
         "request_id": uuid.uuid4().hex,
         "created_at": time.time(),
         "session_id": state_dir.name,
-        "generation": generation,
+        "generation": read_generation(state_dir),
+        "draft_id": draft_id,
+        "approved": True,
         "memory_path": str(snapshot.absolute()),
         "memory_hash": digest,
         "safe_to_reset": True,
@@ -639,9 +710,23 @@ def request_command(memory_value: str) -> int:
     return 0
 
 
+def cancel_command(draft_id: str) -> int:
+    state_dir = supervised_state_dir()
+    try:
+        load_draft(draft_id, state_dir)
+    except NeuralyzerError as exc:
+        print(str(exc), file=sys.stderr)
+        return exc.code
+    root = draft_root(state_dir)
+    (root / f"{draft_id}.md").unlink(missing_ok=True)
+    (root / f"{draft_id}.json").unlink(missing_ok=True)
+    print(f"NEURALYZER_DRAFT_CANCELLED {draft_id}")
+    return 0
+
+
 def main(argv: Sequence[str]) -> int:
     if not argv:
-        print("Usage: neuralyzer <run|validate|request>", file=sys.stderr)
+        print("Usage: neuralyzer <run|validate|propose|approve|cancel>", file=sys.stderr)
         return 2
     command = argv[0]
     if command == "run":
@@ -667,11 +752,21 @@ def main(argv: Sequence[str]) -> int:
             return 1
         print("VALID")
         return 0
-    if command == "request":
+    if command == "propose":
         if len(argv) != 3 or argv[1] != "--memory":
-            print("Usage: neuralyzer request --memory <memory-file|->", file=sys.stderr)
+            print("Usage: neuralyzer propose --memory <memory-file|->", file=sys.stderr)
             return 2
-        return request_command(argv[2])
+        return propose_command(argv[2])
+    if command == "approve":
+        if len(argv) != 3 or argv[1] != "--draft":
+            print("Usage: neuralyzer approve --draft <draft-id>", file=sys.stderr)
+            return 2
+        return approve_command(argv[2])
+    if command == "cancel":
+        if len(argv) != 3 or argv[1] != "--draft":
+            print("Usage: neuralyzer cancel --draft <draft-id>", file=sys.stderr)
+            return 2
+        return cancel_command(argv[2])
     print(f"NEURALYZER_UNKNOWN_COMMAND: {command}", file=sys.stderr)
     return 2
 
