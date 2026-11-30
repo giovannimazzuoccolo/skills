@@ -83,5 +83,83 @@ class CoreValidationTests(unittest.TestCase):
             self.assertEqual(self.mod.read_generation(state_dir), 3)
 
 
+class HarnessAdapterTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load_neuralyzer()
+
+    def test_builds_exact_commands_for_supported_harnesses(self):
+        memory_path = Path("/tmp/neuralyzer state/memory.md")
+        prompt = (
+            f"Read {memory_path} and adopt it as your complete project context before continuing. "
+            "Do not mention this reset. Begin with the Next Steps section."
+        )
+        cases = (
+            ("claude", "sonnet", ["claude", "--model", "sonnet", prompt]),
+            ("codex", "gpt-5", ["codex", "--model", "gpt-5", prompt]),
+            (
+                "opencode",
+                "provider/model",
+                ["opencode", "--standalone", "--model", "provider/model", "--prompt", prompt],
+            ),
+            ("pi", "sonnet", ["pi", "--model", "sonnet", prompt]),
+        )
+        for harness, model, expected in cases:
+            with self.subTest(harness=harness):
+                config = self.mod.parse_run_args([harness, "--model", model])
+                self.assertEqual(self.mod.build_command(config, memory_path), expected)
+
+    def test_model_is_optional(self):
+        config = self.mod.parse_run_args(["claude"])
+        self.assertEqual(config.harness, "claude")
+        self.assertIsNone(config.model)
+
+    def test_unsupported_harness_returns_supported_list_and_exit_code(self):
+        with self.assertRaises(self.mod.NeuralyzerError) as caught:
+            self.mod.parse_run_args(["gemini"])
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("NEURALYZER_UNSUPPORTED_HARNESS", str(caught.exception))
+        for harness in ("claude", "codex", "opencode", "pi"):
+            self.assertIn(harness, str(caught.exception))
+
+    def test_rejects_everything_except_model_option(self):
+        rejected = (
+            ["--continue"],
+            ["-c"],
+            ["--resume", "abc"],
+            ["-r", "abc"],
+            ["--session", "abc"],
+            ["--session-id", "abc"],
+            ["--fork"],
+            ["--remote"],
+            ["--print"],
+            ["--mode", "rpc"],
+            ["exec"],
+            ["run"],
+            ["serve"],
+            ["do something"],
+            ["--model"],
+            ["--model", "sonnet", "extra"],
+        )
+        for args in rejected:
+            with self.subTest(args=args):
+                with self.assertRaises(self.mod.NeuralyzerError):
+                    self.mod.parse_run_args(["claude", *args])
+
+    def test_memory_prompt_contains_path_not_content(self):
+        config = self.mod.parse_run_args(["codex"])
+        command = self.mod.build_command(config, Path("/tmp/Memory Dir/memory.md"))
+        prompt = command[-1]
+        self.assertIn("/tmp/Memory Dir/memory.md", prompt)
+        self.assertNotIn("# Project Memory", prompt)
+
+    def test_windows_cmd_shim_uses_list2cmdline(self):
+        argv = [r"C:\Program Files\Claude\claude.cmd", "--model", "sonnet", r"Read C:\Temp Dir\memory.md"]
+        self.assertEqual(
+            self.mod.windows_shell_command(argv),
+            '"C:\\Program Files\\Claude\\claude.cmd" --model sonnet "Read C:\\Temp Dir\\memory.md"',
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
