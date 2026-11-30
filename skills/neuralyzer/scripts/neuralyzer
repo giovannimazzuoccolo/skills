@@ -451,6 +451,11 @@ class Supervisor:
             errors.append("created_at must be numeric")
         if request.get("safe_to_reset") is not True:
             errors.append("safe_to_reset must be true")
+        if request.get("approved") is not True:
+            errors.append("approved must be true")
+        draft_id = request.get("draft_id")
+        if not isinstance(draft_id, str) or not re.fullmatch(r"[0-9a-f]{32}", draft_id):
+            errors.append("draft_id invalid")
         if request.get("session_id") != self.state_dir.name:
             errors.append("session_id mismatch")
         if request.get("generation") != self.generation:
@@ -471,6 +476,17 @@ class Supervisor:
                 if hashlib.sha256(snapshot.read_bytes()).hexdigest() != memory_hash:
                     errors.append("memory hash mismatch")
             except (OSError, UnicodeDecodeError, NeuralyzerError) as exc:
+                errors.append(str(exc))
+        if not errors and isinstance(draft_id, str):
+            try:
+                _, metadata = load_draft(draft_id, self.state_dir)
+                if metadata.get("memory_hash") != memory_hash:
+                    errors.append("draft hash mismatch")
+                if metadata.get("session_id") != self.state_dir.name:
+                    errors.append("draft session mismatch")
+                if metadata.get("generation") != self.generation:
+                    errors.append("draft generation mismatch")
+            except NeuralyzerError as exc:
                 errors.append(str(exc))
         if errors:
             self.invalidate_request(path, errors)

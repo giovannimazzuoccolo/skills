@@ -330,17 +330,20 @@ class SupervisorIntegrationTests(unittest.TestCase):
             return []
         return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
-    def write_memory_and_request(self, state_dir, generation=0):
+    def propose_draft(self, state_dir, generation=0, text=VALID_MEMORY):
         env = self.supervised_env(state_dir, generation)
         proposal = subprocess.run(
             [sys.executable, str(SCRIPT), "propose", "--memory", "-"],
-            input=VALID_MEMORY,
+            input=text,
             env=env,
             capture_output=True,
             text=True,
         )
         self.assertEqual(proposal.returncode, 0, proposal.stdout + proposal.stderr)
-        draft_id = proposal.stdout.strip().split()[1]
+        return proposal.stdout.strip().split()[1], env
+
+    def write_memory_and_request(self, state_dir, generation=0):
+        draft_id, env = self.propose_draft(state_dir, generation)
         approval = subprocess.run(
             [sys.executable, str(SCRIPT), "approve", "--draft", draft_id],
             env=env,
@@ -395,11 +398,24 @@ class SupervisorIntegrationTests(unittest.TestCase):
             )
             first = self.read_events(events)[0]
             state_dir = Path(first["state_dir"])
-            self.write_memory_and_request(state_dir)
-            request_path = state_dir / "request.json"
-            request = json.loads(request_path.read_text())
-            request["generation"] = 99
-            self.mod.atomic_write(request_path, json.dumps(request))
+            draft_id, _ = self.propose_draft(state_dir)
+            draft_path = state_dir / "drafts" / f"{draft_id}.md"
+            text = draft_path.read_text()
+            digest = hashlib.sha256(text.encode()).hexdigest()
+            snapshot = state_dir / f"memory.0.{digest}.md"
+            self.mod.atomic_write(snapshot, text)
+            request = {
+                "request_id": "b" * 32,
+                "created_at": time.time(),
+                "session_id": state_dir.name,
+                "generation": 99,
+                "draft_id": draft_id,
+                "approved": True,
+                "memory_path": str(snapshot.absolute()),
+                "memory_hash": digest,
+                "safe_to_reset": True,
+            }
+            self.mod.atomic_write(state_dir / "request.json", json.dumps(request))
             stdout, stderr = process.communicate(timeout=5)
             self.assertEqual(process.returncode, 0, stdout + stderr)
             starts = [event for event in self.read_events(events) if event["kind"] == "start"]
@@ -557,6 +573,113 @@ class SupervisorIntegrationTests(unittest.TestCase):
             self.assertIn("created_at", request)
             self.assertIn("request_id", request)
             self.assertIn("draft_id", request)
+
+    def test_proposal_alone_keeps_original_agent_running(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            process, events, _ = self.start_supervisor(
+                root,
+                {"FAKE_AGENT_EXIT_GENERATION": "0", "FAKE_AGENT_EXIT_DELAY": "0.6"},
+            )
+            state_dir = Path(self.read_events(events)[0]["state_dir"])
+            self.propose_draft(state_dir)
+            time.sleep(0.2)
+            starts = [event for event in self.read_events(events) if event["kind"] == "start"]
+            self.assertEqual([event["generation"] for event in starts], [0])
+            self.assertFalse((state_dir / "request.json").exists())
+            stdout, stderr = process.communicate(timeout=5)
+            self.assertEqual(process.returncode, 0, stdout + stderr)
+
+    def test_modified_draft_cannot_be_approved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "session201"
+            state_dir.mkdir()
+            draft_id, env = self.propose_draft(state_dir)
+            draft_path = state_dir / "drafts" / f"{draft_id}.md"
+            draft_path.write_text(VALID_MEMORY.replace("Ship the catalog.", "Tampered."))
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "approve", "--draft", draft_id],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("HASH_MISMATCH", result.stderr)
+            self.assertFalse((state_dir / "request.json").exists())
+
+    def test_unknown_or_stale_draft_cannot_be_approved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "session202"
+            state_dir.mkdir()
+            env = self.supervised_env(state_dir)
+            unknown = subprocess.run(
+                [sys.executable, str(SCRIPT), "approve", "--draft", "0" * 32],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(unknown.returncode, 0)
+            draft_id, env = self.propose_draft(state_dir)
+            self.mod.write_generation(state_dir, 1)
+            stale = subprocess.run(
+                [sys.executable, str(SCRIPT), "approve", "--draft", draft_id],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(stale.returncode, 0)
+            self.assertFalse((state_dir / "request.json").exists())
+
+    def test_unapproved_request_is_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            process, events, _ = self.start_supervisor(
+                root,
+                {"FAKE_AGENT_EXIT_GENERATION": "0", "FAKE_AGENT_EXIT_DELAY": "0.6"},
+            )
+            state_dir = Path(self.read_events(events)[0]["state_dir"])
+            draft_id, _ = self.propose_draft(state_dir)
+            draft_path = state_dir / "drafts" / f"{draft_id}.md"
+            text = draft_path.read_text()
+            digest = hashlib.sha256(text.encode()).hexdigest()
+            snapshot = state_dir / f"memory.0.{digest}.md"
+            self.mod.atomic_write(snapshot, text)
+            request = {
+                "request_id": "a" * 32,
+                "created_at": time.time(),
+                "session_id": state_dir.name,
+                "generation": 0,
+                "draft_id": draft_id,
+                "approved": False,
+                "memory_path": str(snapshot.absolute()),
+                "memory_hash": digest,
+                "safe_to_reset": True,
+            }
+            self.mod.atomic_write(state_dir / "request.json", json.dumps(request))
+            stdout, stderr = process.communicate(timeout=5)
+            self.assertEqual(process.returncode, 0, stdout + stderr)
+            starts = [event for event in self.read_events(events) if event["kind"] == "start"]
+            self.assertEqual([event["generation"] for event in starts], [0])
+
+    def test_failed_reset_preserves_draft_and_approved_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            process, events, _ = self.start_supervisor(root, {"FAKE_AGENT_FAIL_GENERATION": "1"})
+            state_dir = Path(self.read_events(events)[0]["state_dir"])
+            draft_id, _ = self.propose_draft(state_dir)
+            approval = subprocess.run(
+                [sys.executable, str(SCRIPT), "approve", "--draft", draft_id],
+                env=self.supervised_env(state_dir),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(approval.returncode, 0, approval.stdout + approval.stderr)
+            request = json.loads((state_dir / "request.json").read_text())
+            snapshot = Path(request["memory_path"])
+            stdout, stderr = process.communicate(timeout=5)
+            self.assertNotEqual(process.returncode, 0, stdout + stderr)
+            self.assertTrue((state_dir / "drafts" / f"{draft_id}.md").exists())
+            self.assertTrue(snapshot.exists())
 
     def test_malformed_request_is_ignored_without_crashing(self):
         with tempfile.TemporaryDirectory() as tmp:
