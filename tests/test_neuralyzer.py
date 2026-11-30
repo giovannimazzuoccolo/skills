@@ -1,6 +1,12 @@
 import importlib.machinery
 import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -159,6 +165,130 @@ class HarnessAdapterTests(unittest.TestCase):
             self.mod.windows_shell_command(argv),
             '"C:\\Program Files\\Claude\\claude.cmd" --model sonnet "Read C:\\Temp Dir\\memory.md"',
         )
+
+
+class SupervisorIntegrationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load_neuralyzer()
+
+    def start_supervisor(self, root, extra_env=None):
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        fake = bin_dir / "claude"
+        shutil.copy2(Path(__file__).with_name("fake_agent.py"), fake)
+        fake.chmod(0o755)
+        events = root / "events.jsonl"
+        env = os.environ.copy()
+        env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+        env["FAKE_AGENT_EVENT_FILE"] = str(events)
+        env["FAKE_AGENT_EXIT_GENERATION"] = "1"
+        env["FAKE_AGENT_EXIT_DELAY"] = "0.5"
+        if extra_env:
+            env.update(extra_env)
+        process = subprocess.Popen(
+            [sys.executable, str(SCRIPT), "run", "claude"],
+            cwd=root,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.wait_for_events(events, 1)
+        return process, events, env
+
+    def wait_for_events(self, path, count, timeout=3.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if path.exists() and len(self.read_events(path)) >= count:
+                return
+            time.sleep(0.02)
+        self.fail(f"Timed out waiting for {count} events in {path}")
+
+    def read_events(self, path):
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+    def write_memory_and_request(self, state_dir, generation=0):
+        memory_path = state_dir / "memory.md"
+        self.mod.atomic_write(memory_path, VALID_MEMORY)
+        request = {
+            "session_id": state_dir.name,
+            "generation": generation,
+            "memory_path": str(memory_path.absolute()),
+            "safe_to_reset": True,
+        }
+        self.mod.atomic_write(state_dir / "request.json", json.dumps(request))
+        return memory_path
+
+    def test_valid_request_restarts_with_new_generation_and_memory_prompt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            process, events, _ = self.start_supervisor(root)
+            first = self.read_events(events)[0]
+            state_dir = Path(first["state_dir"])
+            memory_path = self.write_memory_and_request(state_dir)
+            stdout, stderr = process.communicate(timeout=5)
+            self.assertEqual(process.returncode, 0, stdout + stderr)
+            recorded = self.read_events(events)
+            starts = [event for event in recorded if event["kind"] == "start"]
+            self.assertEqual([event["generation"] for event in starts], [0, 1])
+            self.assertEqual(starts[0]["argv"], [])
+            self.assertEqual(starts[1]["supervised"], "1")
+            self.assertIn(str(memory_path.absolute()), starts[1]["argv"][-1])
+            self.assertFalse(state_dir.exists())
+
+    def test_stale_request_is_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            process, events, _ = self.start_supervisor(
+                root,
+                {"FAKE_AGENT_EXIT_GENERATION": "0", "FAKE_AGENT_EXIT_DELAY": "0.4"},
+            )
+            first = self.read_events(events)[0]
+            state_dir = Path(first["state_dir"])
+            self.write_memory_and_request(state_dir, generation=99)
+            stdout, stderr = process.communicate(timeout=5)
+            self.assertEqual(process.returncode, 0, stdout + stderr)
+            starts = [event for event in self.read_events(events) if event["kind"] == "start"]
+            self.assertEqual([event["generation"] for event in starts], [0])
+            self.assertFalse(state_dir.exists())
+
+    def test_failed_replacement_rolls_back_and_preserves_memory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            process, events, _ = self.start_supervisor(root, {"FAKE_AGENT_FAIL_GENERATION": "1"})
+            first = self.read_events(events)[0]
+            state_dir = Path(first["state_dir"])
+            memory_path = self.write_memory_and_request(state_dir)
+            stdout, stderr = process.communicate(timeout=5)
+            self.assertNotEqual(process.returncode, 0, stdout + stderr)
+            self.assertTrue(state_dir.exists())
+            self.assertEqual(self.mod.read_generation(state_dir), 0)
+            self.assertTrue(memory_path.exists())
+
+    def test_request_command_writes_valid_handshake(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "session123"
+            state_dir.mkdir()
+            self.mod.write_generation(state_dir, 2)
+            memory_path = state_dir / "memory.md"
+            self.mod.atomic_write(memory_path, VALID_MEMORY)
+            env = os.environ.copy()
+            env["NEURALYZER_STATE_DIR"] = str(state_dir)
+            env["NEURALYZER_SESSION_ID"] = state_dir.name
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "request", "--memory", str(memory_path)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            request = json.loads((state_dir / "request.json").read_text())
+            self.assertEqual(request["generation"], 2)
+            self.assertEqual(request["session_id"], state_dir.name)
+            self.assertTrue(request["safe_to_reset"])
 
 
 if __name__ == "__main__":
