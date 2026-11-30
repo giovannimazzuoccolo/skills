@@ -50,6 +50,8 @@ python3 <skill-dir>/scripts/neuralyzer request --memory - <<'MEMORY'
 MEMORY
 ```
 
+On Windows, use `py -3` instead of `python3`.
+
 8. **End immediately.** If the command prints `NEURALYZER_ARMED`, run no more tools and end the turn. The supervisor performs the reset.
 
 ## Memory rules

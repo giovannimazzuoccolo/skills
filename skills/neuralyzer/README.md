@@ -75,6 +75,8 @@ On Windows, invoke the script with `py -3` if needed.
 neuralyzer/
 ├── SKILL.md
 ├── README.md
+├── agents/
+│   └── openai.yaml
 ├── scripts/
 │   └── neuralyzer
 └── references/

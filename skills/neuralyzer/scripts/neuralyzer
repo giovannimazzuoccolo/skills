@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 
+import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -31,49 +33,8 @@ HISTORICAL_PHRASES = (
     "in the previous conversation",
     "as we said earlier",
 )
-
-
-def validate_memory(text: str) -> list[str]:
-    errors = []
-    for heading in REQUIRED_HEADINGS:
-        if f"## {heading}" not in text:
-            errors.append(f"Missing required heading: {heading}")
-    lowered = text.lower()
-    for phrase in HISTORICAL_PHRASES:
-        if phrase in lowered:
-            errors.append(f"Memory contains historical phrasing: {phrase}")
-    if len(text.encode("utf-8")) > MAX_MEMORY_BYTES:
-        errors.append("Memory exceeds the 64 KiB limit")
-    return errors
-
-
-def atomic_write(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
-
-
-def read_generation(state_dir: Path) -> int:
-    path = state_dir / "generation"
-    try:
-        return int(path.read_text(encoding="utf-8").strip())
-    except (FileNotFoundError, ValueError):
-        return 0
-
-
-def write_generation(state_dir: Path, generation: int) -> None:
-    atomic_write(state_dir / "generation", f"{generation}\n")
-
-
-SUPPORTED_HARNESSES = ("claude", "codex", "opencode", "pi")
+SAFE_MODEL = re.compile(r"^[A-Za-z0-9._:/@+-]+$")
+WINDOWS_UNSAFE = set("%!&|<>^()\r\n")
 
 
 class NeuralyzerError(Exception):
@@ -86,6 +47,93 @@ class NeuralyzerError(Exception):
 class RunConfig:
     harness: str
     model: str | None = None
+
+
+def validate_memory(text: str) -> list[str]:
+    errors = []
+    without_fences = re.sub(r"```.*?```", "", text, flags=re.DOTALL)
+    for heading in REQUIRED_HEADINGS:
+        match = re.search(rf"^## {re.escape(heading)}\s*$", without_fences, re.MULTILINE)
+        if not match:
+            errors.append(f"Missing required heading: {heading}")
+            continue
+        next_heading = re.search(r"^## ", without_fences[match.end() :], re.MULTILINE)
+        end = match.end() + next_heading.start() if next_heading else len(without_fences)
+        if not without_fences[match.end() : end].strip():
+            errors.append(f"Required section is empty: {heading}")
+    lowered = text.lower()
+    for phrase in HISTORICAL_PHRASES:
+        if phrase in lowered:
+            errors.append(f"Memory contains historical phrasing: {phrase}")
+    if len(text.encode("utf-8")) > MAX_MEMORY_BYTES:
+        errors.append("Memory exceeds the 64 KiB limit")
+    return errors
+
+
+def read_limited_text(path: Path, limit: int = MAX_MEMORY_BYTES) -> str:
+    with path.open("rb") as handle:
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise NeuralyzerError(f"Input exceeds the {limit} byte limit")
+    return data.decode("utf-8")
+
+
+def atomic_write(path: Path, content: str) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def append_log(path: Path, payload: dict) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(payload) + "\n")
+
+
+def read_generation(state_dir: Path) -> int:
+    try:
+        return int(read_limited_text(state_dir / "generation", 32).strip())
+    except (FileNotFoundError, NeuralyzerError, ValueError):
+        return 0
+
+
+def write_generation(state_dir: Path, generation: int) -> None:
+    atomic_write(state_dir / "generation", f"{generation}\n")
+
+
+def process_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+            return True
+        except (ProcessLookupError, PermissionError):
+            return False
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = kernel32.OpenProcess(wintypes.DWORD(0x1000), False, pid)
+    if not handle:
+        return False
+    try:
+        exit_code = wintypes.DWORD()
+        return bool(kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))) and exit_code.value == 259
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+SUPPORTED_HARNESSES = ("claude", "codex", "opencode", "pi")
 
 
 def parse_run_args(argv: Sequence[str]) -> RunConfig:
@@ -102,11 +150,10 @@ def parse_run_args(argv: Sequence[str]) -> RunConfig:
     if not args:
         return RunConfig(harness=harness)
     if len(args) == 2 and args[0] == "--model" and args[1]:
+        if not SAFE_MODEL.fullmatch(args[1]):
+            raise NeuralyzerError("NEURALYZER_INVALID_MODEL: model contains unsafe characters", 2)
         return RunConfig(harness=harness, model=args[1])
-    raise NeuralyzerError(
-        "NEURALYZER_INVALID_ARGUMENTS: only --model <value> is accepted",
-        2,
-    )
+    raise NeuralyzerError("NEURALYZER_INVALID_ARGUMENTS: only --model <value> is accepted", 2)
 
 
 def memory_prompt(memory_path: Path) -> str:
@@ -120,7 +167,7 @@ def memory_prompt(memory_path: Path) -> str:
 def build_command(config: RunConfig, memory_path: Path) -> list[str]:
     prompt = memory_prompt(memory_path)
     if config.harness == "opencode":
-        command = ["opencode", "--standalone"]
+        command = ["opencode", "mini", "--standalone"]
         if config.model:
             command.extend(["--model", config.model])
         command.extend(["--prompt", prompt])
@@ -132,13 +179,9 @@ def build_command(config: RunConfig, memory_path: Path) -> list[str]:
     return command
 
 
-def windows_shell_command(argv: list[str]) -> str:
-    return subprocess.list2cmdline(argv)
-
-
 def build_initial_command(config: RunConfig) -> list[str]:
     if config.harness == "opencode":
-        command = ["opencode", "--standalone"]
+        command = ["opencode", "mini", "--standalone"]
     else:
         command = [config.harness]
     if config.model:
@@ -146,21 +189,116 @@ def build_initial_command(config: RunConfig) -> list[str]:
     return command
 
 
+def validate_windows_argv(argv: list[str]) -> None:
+    for argument in argv:
+        if any(character in WINDOWS_UNSAFE for character in argument):
+            raise NeuralyzerError("NEURALYZER_UNSAFE_WINDOWS_ARGUMENT", 2)
+
+
+def windows_shell_command(argv: list[str]) -> str:
+    validate_windows_argv(argv)
+    return subprocess.list2cmdline(argv)
+
+
+class WindowsJob:
+    def __init__(self):
+        import ctypes
+        from ctypes import wintypes
+
+        self.ctypes = ctypes
+        self.kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        class IoCounters(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_ulonglong),
+                ("WriteOperationCount", ctypes.c_ulonglong),
+                ("OtherOperationCount", ctypes.c_ulonglong),
+                ("ReadTransferCount", ctypes.c_ulonglong),
+                ("WriteTransferCount", ctypes.c_ulonglong),
+                ("OtherTransferCount", ctypes.c_ulonglong),
+            ]
+
+        class BasicLimit(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_longlong),
+                ("PerJobUserTimeLimit", ctypes.c_longlong),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class ExtendedLimit(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", BasicLimit),
+                ("IoInfo", IoCounters),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        self.extended_limit = ExtendedLimit
+        self.kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        self.kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        self.kernel32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        self.kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        self.kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        self.kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        self.handle = self.kernel32.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise NeuralyzerError("NEURALYZER_JOB_OBJECT_FAILED")
+        info = ExtendedLimit()
+        info.BasicLimitInformation.LimitFlags = 0x2000
+        if not self.kernel32.SetInformationJobObject(
+            self.handle,
+            9,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        ):
+            self.close()
+            raise NeuralyzerError("NEURALYZER_JOB_OBJECT_FAILED")
+
+    def assign(self, process: subprocess.Popen) -> None:
+        if not self.kernel32.AssignProcessToJobObject(self.handle, int(process._handle)):
+            raise NeuralyzerError("NEURALYZER_JOB_ASSIGN_FAILED")
+
+    def terminate(self) -> None:
+        self.kernel32.TerminateJobObject(self.handle, 1)
+
+    def close(self) -> None:
+        if self.handle:
+            self.kernel32.CloseHandle(self.handle)
+            self.handle = None
+
+
 class Supervisor:
     def __init__(self, config: RunConfig, state_dir: Path):
         self.config = config
         self.state_dir = state_dir
-        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.cwd = Path.cwd()
         self.generation = read_generation(state_dir)
         self.child: subprocess.Popen | None = None
+        self.pgid: int | None = None
+        self.job: WindowsJob | None = None
         write_generation(state_dir, self.generation)
+        atomic_write(
+            state_dir / "supervisor.json",
+            json.dumps({"pid": os.getpid(), "harness": config.harness, "cwd": str(self.cwd)}) + "\n",
+        )
         self.log("supervisor_started", harness=config.harness, cwd=str(self.cwd))
 
     def log(self, event: str, **fields) -> None:
-        payload = {"event": event, "timestamp": time.time(), **fields}
-        with (self.state_dir / "events.log").open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(payload) + "\n")
+        append_log(self.state_dir / "events.log", {"event": event, "timestamp": time.time(), **fields})
 
     def environment(self, generation: int) -> dict[str, str]:
         env = os.environ.copy()
@@ -178,35 +316,47 @@ class Supervisor:
     def spawn(self, command: list[str], generation: int) -> None:
         executable = shutil.which(command[0])
         if not executable:
-            raise NeuralyzerError(f"NEURALYZER_HARNESS_NOT_FOUND: {command[0]}", 1)
+            raise NeuralyzerError(f"NEURALYZER_HARNESS_NOT_FOUND: {command[0]}")
         actual = [executable, *command[1:]]
         kwargs = {}
         if os.name == "nt":
+            validate_windows_argv(actual)
             kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
             if executable.lower().endswith(".cmd"):
                 actual = ["cmd.exe", "/d", "/s", "/c", windows_shell_command(actual)]
         else:
             kwargs["start_new_session"] = True
-        self.child = subprocess.Popen(
-            actual,
-            cwd=self.cwd,
-            env=self.environment(generation),
-            **kwargs,
-        )
-        atomic_write(
-            self.state_dir / "agent.json",
-            json.dumps(
-                {
-                    "pid": self.child.pid,
-                    "generation": generation,
-                    "command": actual,
-                    "cwd": str(self.cwd),
-                },
-                indent=2,
+        child = subprocess.Popen(actual, cwd=self.cwd, env=self.environment(generation), **kwargs)
+        self.child = child
+        if os.name == "nt":
+            job = WindowsJob()
+            try:
+                job.assign(child)
+            except Exception:
+                child.terminate()
+                job.close()
+                self.child = None
+                raise
+            self.job = job
+        else:
+            self.pgid = os.getpgid(child.pid)
+        try:
+            atomic_write(
+                self.state_dir / "agent.json",
+                json.dumps(
+                    {
+                        "pid": child.pid,
+                        "generation": generation,
+                        "command": actual,
+                        "cwd": str(self.cwd),
+                    },
+                    indent=2,
+                )
+                + "\n",
             )
-            + "\n",
-        )
-        self.log("agent_started", generation=generation, pid=self.child.pid, command=actual)
+            self.log("agent_started", generation=generation, pid=child.pid, command=actual)
+        except OSError as exc:
+            self.log("agent_bookkeeping_failed", error=str(exc), generation=generation)
 
     def wait_for_exit(self, timeout: float) -> bool:
         if self.child is None:
@@ -217,109 +367,189 @@ class Supervisor:
         except subprocess.TimeoutExpired:
             return False
 
+    def posix_group_exists(self, pgid: int) -> bool:
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
+    def wait_for_group_exit(self, pgid: int, timeout: float) -> bool:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.child is not None:
+                self.child.poll()
+            if not self.posix_group_exists(pgid):
+                return True
+            time.sleep(0.02)
+        return not self.posix_group_exists(pgid)
+
     def interrupt_child(self) -> None:
-        if self.child is None or self.child.poll() is not None:
-            return
+        child = self.child
         if os.name == "nt":
-            self.child.send_signal(signal.CTRL_BREAK_EVENT)
-            if self.wait_for_exit(0.5):
-                return
-            self.child.terminate()
-            if self.wait_for_exit(1.0):
-                return
-            subprocess.run(
-                ["taskkill", "/PID", str(self.child.pid), "/T", "/F"],
-                capture_output=True,
-                check=False,
-            )
-            self.wait_for_exit(1.0)
-            return
-        os.killpg(os.getpgid(self.child.pid), signal.SIGINT)
-        if self.wait_for_exit(0.5):
-            return
-        os.killpg(os.getpgid(self.child.pid), signal.SIGTERM)
-        if self.wait_for_exit(1.0):
-            return
-        os.killpg(os.getpgid(self.child.pid), signal.SIGKILL)
-        self.wait_for_exit(1.0)
+            if self.job is not None:
+                self.job.terminate()
+            elif child is not None and child.poll() is None:
+                child.send_signal(signal.CTRL_BREAK_EVENT)
+            self.wait_for_exit(0.5)
+            if self.job is not None:
+                self.job.close()
+                self.job = None
+            elif child is not None and child.poll() is None:
+                subprocess.run(
+                    ["taskkill", "/PID", str(child.pid), "/T", "/F"],
+                    capture_output=True,
+                    check=False,
+                )
+                self.wait_for_exit(1.0)
+        else:
+            pgid = self.pgid
+            if pgid is not None:
+                for sig, grace in ((signal.SIGINT, 0.5), (signal.SIGTERM, 1.0), (signal.SIGKILL, 1.0)):
+                    try:
+                        os.killpg(pgid, sig)
+                    except ProcessLookupError:
+                        break
+                    if self.wait_for_group_exit(pgid, grace):
+                        break
+            if child is not None:
+                self.wait_for_exit(0.2)
+        self.child = None
+        self.pgid = None
+
+    def invalidate_request(self, path: Path, errors: list[str]) -> None:
+        self.log("invalid_request", errors=errors)
+        destination = self.state_dir / f"invalid-request.{uuid.uuid4().hex}.json"
+        try:
+            os.replace(path, destination)
+        except OSError:
+            pass
 
     def validate_request(self) -> dict | None:
         path = self.state_dir / "request.json"
-        if not path.exists():
+        marker = self.state_dir / "reset-in-progress"
+        if not path.exists() or marker.exists():
             return None
         try:
-            request = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            self.log("invalid_request", error=str(exc))
-            path.unlink(missing_ok=True)
+            request = json.loads(read_limited_text(path, 64 * 1024))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, NeuralyzerError) as exc:
+            self.invalidate_request(path, [str(exc)])
+            return None
+        if not isinstance(request, dict):
+            self.invalidate_request(path, ["request must be a JSON object"])
             return None
         errors = []
+        if not isinstance(request.get("session_id"), str):
+            errors.append("session_id must be a string")
+        if isinstance(request.get("generation"), bool) or not isinstance(request.get("generation"), int):
+            errors.append("generation must be an integer")
+        if not isinstance(request.get("request_id"), str):
+            errors.append("request_id must be a string")
+        if not isinstance(request.get("created_at"), (int, float)):
+            errors.append("created_at must be numeric")
+        if request.get("safe_to_reset") is not True:
+            errors.append("safe_to_reset must be true")
         if request.get("session_id") != self.state_dir.name:
             errors.append("session_id mismatch")
         if request.get("generation") != self.generation:
             errors.append("stale generation")
-        if request.get("safe_to_reset") is not True:
-            errors.append("safe_to_reset must be true")
-        memory_path = self.state_dir / "memory.md"
-        if request.get("memory_path") != str(memory_path.absolute()):
+        memory_path_value = request.get("memory_path")
+        memory_hash = request.get("memory_hash")
+        snapshot = Path(memory_path_value) if isinstance(memory_path_value, str) else None
+        if snapshot is None or snapshot.parent != self.state_dir or not snapshot.name.startswith(
+            f"memory.{self.generation}."
+        ):
             errors.append("memory_path mismatch")
-        if not memory_path.exists():
-            errors.append("memory file missing")
-        else:
-            errors.extend(validate_memory(memory_path.read_text(encoding="utf-8")))
+        if not isinstance(memory_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", memory_hash):
+            errors.append("memory_hash invalid")
+        if not errors and snapshot is not None:
+            try:
+                memory = read_limited_text(snapshot)
+                errors.extend(validate_memory(memory))
+                if hashlib.sha256(snapshot.read_bytes()).hexdigest() != memory_hash:
+                    errors.append("memory hash mismatch")
+            except (OSError, UnicodeDecodeError, NeuralyzerError) as exc:
+                errors.append(str(exc))
         if errors:
-            self.log("invalid_request", errors=errors)
-            path.unlink(missing_ok=True)
+            self.invalidate_request(path, errors)
+            return None
+        try:
+            fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(fd)
+            os.replace(path, self.state_dir / f"request.processing.{request['request_id']}.json")
+        except FileExistsError:
+            return None
+        except OSError as exc:
+            self.log("request_claim_failed", error=str(exc))
             return None
         return request
 
-    def handle_reset(self) -> bool:
-        previous = self.generation
-        self.log("reset_requested", generation=previous)
+    def rollback(self, previous: int, next_generation: int, reason: str) -> None:
         self.interrupt_child()
-        self.child = None
-        (self.state_dir / "request.json").unlink(missing_ok=True)
+        write_generation(self.state_dir, previous)
+        self.generation = previous
+        (self.state_dir / "reset-in-progress").unlink(missing_ok=True)
+        self.log("reset_failed", reason=reason, generation=next_generation)
+
+    def handle_reset(self, request: dict) -> bool:
+        previous = self.generation
         next_generation = previous + 1
+        snapshot = Path(request["memory_path"])
+        self.log(
+            "reset_requested",
+            generation=previous,
+            request_id=request["request_id"],
+            memory_hash=request["memory_hash"],
+        )
+        agent_path = self.state_dir / "agent.json"
+        if agent_path.exists():
+            try:
+                shutil.copyfile(agent_path, self.state_dir / f"agent.{previous}.json")
+            except OSError:
+                pass
+        self.interrupt_child()
         write_generation(self.state_dir, next_generation)
         self.generation = next_generation
         try:
-            self.spawn(build_command(self.config, self.state_dir / "memory.md"), next_generation)
-        except OSError as exc:
-            write_generation(self.state_dir, previous)
-            self.generation = previous
-            self.log("replacement_launch_failed", error=str(exc), generation=next_generation)
+            self.spawn(build_command(self.config, snapshot), next_generation)
+        except (NeuralyzerError, OSError) as exc:
+            self.rollback(previous, next_generation, str(exc))
             print(f"NEURALYZER_RESET_FAILED: {exc}", file=sys.stderr)
-            print(f"Memory preserved at {self.state_dir / 'memory.md'}", file=sys.stderr)
+            print(f"Memory preserved at {snapshot}", file=sys.stderr)
+            print(f"Relaunch with: {self.relaunch_command()}", file=sys.stderr)
             return False
         time.sleep(0.25)
         if self.child is not None and self.child.poll() is not None:
             returncode = self.child.returncode
-            self.child = None
-            write_generation(self.state_dir, previous)
-            self.generation = previous
-            self.log("replacement_exited", returncode=returncode, generation=next_generation)
+            self.rollback(previous, next_generation, f"replacement exited with {returncode}")
             print(f"NEURALYZER_RESET_FAILED: replacement exited with {returncode}", file=sys.stderr)
-            print(f"Memory preserved at {self.state_dir / 'memory.md'}", file=sys.stderr)
-            print(
-                "Relaunch with: "
-                + subprocess.list2cmdline([sys.executable, str(Path(__file__).absolute()), "run", self.config.harness]),
-                file=sys.stderr,
-            )
+            print(f"Memory preserved at {snapshot}", file=sys.stderr)
+            print(f"Relaunch with: {self.relaunch_command()}", file=sys.stderr)
             return False
         print("\x1b[?25h\x1b[?1049l", end="")
         print("⚡ NEURALYZED — fresh session, clean memory")
-        self.log("reset_complete", generation=next_generation)
+        (self.state_dir / "reset-in-progress").unlink(missing_ok=True)
+        self.log("reset_complete", generation=next_generation, memory_hash=request["memory_hash"])
         return True
+
+    def relaunch_command(self) -> str:
+        args = [sys.executable, str(Path(__file__).absolute()), "run", self.config.harness]
+        if self.config.model:
+            args.extend(["--model", self.config.model])
+        return subprocess.list2cmdline(args)
 
     def run(self) -> int:
         try:
             self.spawn(build_initial_command(self.config), self.generation)
-        except OSError as exc:
+        except (NeuralyzerError, OSError) as exc:
             print(f"NEURALYZER_HARNESS_NOT_FOUND: {exc}", file=sys.stderr)
             return 1
         while True:
-            if self.validate_request() is not None:
-                if not self.handle_reset():
+            request = self.validate_request()
+            if request is not None:
+                if not self.handle_reset(request):
                     return 1
                 continue
             if self.child is not None:
@@ -332,29 +562,79 @@ class Supervisor:
             time.sleep(0.05)
 
 
-def request_command(memory_value: str) -> int:
+def validate_supervision() -> Path:
     state_dir_value = os.environ.get("NEURALYZER_STATE_DIR")
-    if not state_dir_value:
-        print("NEURALYZER_RESET_UNAVAILABLE: NEURALYZER_STATE_DIR is not set", file=sys.stderr)
-        return 1
+    if os.environ.get("NEURALYZER_SUPERVISED") != "1" or not state_dir_value:
+        raise NeuralyzerError("NEURALYZER_RESET_UNAVAILABLE: no supervised session")
     state_dir = Path(state_dir_value)
-    if memory_value == "-":
-        memory_path = state_dir / "memory.md"
-        atomic_write(memory_path, sys.stdin.read())
-    else:
-        memory_path = Path(memory_value)
-    errors = validate_memory(memory_path.read_text(encoding="utf-8"))
+    agent = os.environ.get("NEURALYZER_AGENT")
+    if agent not in SUPPORTED_HARNESSES:
+        raise NeuralyzerError("NEURALYZER_UNSUPPORTED_HARNESS: invalid supervised agent")
+    if os.environ.get("NEURALYZER_SESSION_ID") != state_dir.name:
+        raise NeuralyzerError("NEURALYZER_RESET_UNAVAILABLE: session mismatch")
+    try:
+        generation = int(os.environ.get("NEURALYZER_GENERATION", ""))
+    except ValueError as exc:
+        raise NeuralyzerError("NEURALYZER_RESET_UNAVAILABLE: invalid generation") from exc
+    if generation != read_generation(state_dir):
+        raise NeuralyzerError("NEURALYZER_RESET_UNAVAILABLE: stale generation")
+    try:
+        supervisor = json.loads(read_limited_text(state_dir / "supervisor.json", 4096))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, NeuralyzerError) as exc:
+        raise NeuralyzerError("NEURALYZER_RESET_UNAVAILABLE: supervisor metadata missing") from exc
+    if not isinstance(supervisor, dict) or not process_alive(int(supervisor.get("pid", -1))):
+        raise NeuralyzerError("NEURALYZER_RESET_UNAVAILABLE: supervisor is not running")
+    return state_dir
+
+
+def request_command(memory_value: str) -> int:
+    try:
+        state_dir = validate_supervision()
+    except NeuralyzerError as exc:
+        print(str(exc), file=sys.stderr)
+        return exc.code
+    if (state_dir / "request.json").exists() or (state_dir / "reset-in-progress").exists():
+        print("NEURALYZER_REQUEST_IN_FLIGHT", file=sys.stderr)
+        return 1
+    try:
+        if memory_value == "-":
+            data = sys.stdin.buffer.read(MAX_MEMORY_BYTES + 1)
+            if len(data) > MAX_MEMORY_BYTES:
+                raise NeuralyzerError("Memory exceeds the 64 KiB limit")
+            text = data.decode("utf-8")
+        else:
+            text = read_limited_text(Path(memory_value))
+    except (OSError, UnicodeDecodeError, NeuralyzerError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    errors = validate_memory(text)
     if errors:
         for error in errors:
             print(error, file=sys.stderr)
         return 1
+    generation = read_generation(state_dir)
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    snapshot = state_dir / f"memory.{generation}.{digest}.md"
+    atomic_write(snapshot, text)
+    atomic_write(state_dir / "memory.md", text)
     request = {
+        "request_id": uuid.uuid4().hex,
+        "created_at": time.time(),
         "session_id": state_dir.name,
-        "generation": read_generation(state_dir),
-        "memory_path": str(memory_path.absolute()),
+        "generation": generation,
+        "memory_path": str(snapshot.absolute()),
+        "memory_hash": digest,
         "safe_to_reset": True,
     }
-    atomic_write(state_dir / "request.json", json.dumps(request, indent=2) + "\n")
+    try:
+        fd = os.open(state_dir / "request.json", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(request, indent=2) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+    except FileExistsError:
+        print("NEURALYZER_REQUEST_IN_FLIGHT", file=sys.stderr)
+        return 1
     print("NEURALYZER_ARMED")
     return 0
 
@@ -376,7 +656,11 @@ def main(argv: Sequence[str]) -> int:
         if len(argv) != 2:
             print("Usage: neuralyzer validate <memory-file>", file=sys.stderr)
             return 2
-        errors = validate_memory(Path(argv[1]).read_text(encoding="utf-8"))
+        try:
+            errors = validate_memory(read_limited_text(Path(argv[1])))
+        except (OSError, UnicodeDecodeError, NeuralyzerError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
         if errors:
             for error in errors:
                 print(error, file=sys.stderr)
@@ -385,7 +669,7 @@ def main(argv: Sequence[str]) -> int:
         return 0
     if command == "request":
         if len(argv) != 3 or argv[1] != "--memory":
-            print("Usage: neuralyzer request --memory <memory-file>", file=sys.stderr)
+            print("Usage: neuralyzer request --memory <memory-file|->", file=sys.stderr)
             return 2
         return request_command(argv[2])
     print(f"NEURALYZER_UNKNOWN_COMMAND: {command}", file=sys.stderr)

@@ -65,7 +65,7 @@ The skill must never pretend that context was erased. If a genuine reset cannot 
 8. **Reset uses a graceful interrupt handshake.** When a valid request appears, the supervisor sends the platform's interrupt equivalent to the agent process group, waits briefly, then escalates to terminate and force-kill only if needed. The skill writes the request as its final action and ends immediately.
 9. **OpenCode runs standalone in v1.** The supervisor always adds `--standalone` and rejects `--server`, `run`, `serve`, and resume flags. This keeps the TUI and its private server inside the supervised process group.
 10. **Generation advances before launch and rolls back on immediate failure.** The next generation is written before spawning the fresh agent so the child receives the correct environment. If the child exits during the startup grace period, the previous generation is restored and failure is reported.
-11. **Neuralyzer is explicit-only.** `SKILL.md` sets `disable-model-invocation: true`; OpenCode also receives `metadata.opencode/autoinvoke: false`. No extra agent manifest is required for v1.
+11. **Neuralyzer is explicit-only.** `SKILL.md` sets `disable-model-invocation: true`; OpenCode also receives `metadata.opencode/autoinvoke: false`; Codex receives `agents/openai.yaml` with `policy.allow_implicit_invocation: false`.
 12. **Memory is transported by file path, not argv.** The fresh agent receives a short fixed prompt telling it to read the absolute memory-file path and adopt that memory before continuing. This avoids Windows and POSIX command-line limits and shell interpolation. Memory is capped at 64 KiB.
 13. **The supervisor launch directory is authoritative.** V1 does not track in-session directory changes; reset returns to the directory from which `neuralyzer run` was started.
 
@@ -77,6 +77,8 @@ The skill must never pretend that context was erased. If a genuine reset cannot 
 skills/neuralyzer/
 ├── SKILL.md
 ├── README.md
+├── agents/
+│   └── openai.yaml
 ├── scripts/
 │   └── neuralyzer
 └── references/
@@ -128,7 +130,7 @@ The supervisor exports:
 | --- | --- | --- |
 | Claude Code | `claude --model <value> "<memory-prompt>"` | Everything except `--model <value>` |
 | Codex CLI | `codex --model <value> "<memory-prompt>"` | Everything except `--model <value>` |
-| OpenCode | `opencode --standalone --model <value> --prompt "<memory-prompt>"` | Everything except `--model <value>` |
+| OpenCode | `opencode mini --standalone --model <value> --prompt "<memory-prompt>"` | Everything except `--model <value>` |
 | Pi | `pi --model <value> "<memory-prompt>"` | Everything except `--model <value>` |
 
 `<memory-prompt>` is a fixed short instruction to read the absolute `memory.md` path and adopt it before continuing.
@@ -164,7 +166,8 @@ Rules:
 - Unknowns remain explicit; the skill never invents facts.
 - Secrets and credentials are excluded.
 - The validator enforces required headings, a 64 KiB maximum size, banned historical phrasing, and request/session consistency.
-- The fresh agent receives the memory file path in a fixed prompt; memory content never passes through argv.
+- The fresh agent receives an immutable generation-specific memory snapshot path in a fixed prompt; memory content never passes through argv.
+- Requests carry a request ID, timestamp, snapshot path, and SHA-256 hash. Duplicate or in-flight requests are rejected.
 
 ## Safety and Reliability
 
@@ -172,7 +175,7 @@ Rules:
 - The supervisor never deletes agent transcripts or project files.
 - Reset requires an explicit user invocation and a valid request file.
 - The skill must not request reset while known background jobs, subagents, or tool calls are active. Cross-harness detection is best-effort in v1; the supervisor's graceful interrupt is the final boundary.
-- The supervisor terminates the whole local agent process group so child processes do not survive silently. OpenCode standalone mode keeps its private server in that group.
+- The supervisor terminates the whole local agent process group or Windows Job Object so child processes do not survive silently. OpenCode standalone mode keeps its private server in that group.
 - State writes use atomic replace operations.
 - Invalid, stale, or mismatched requests are ignored and logged.
 - If the supervisor is absent or unavailable, the skill preserves the memory and reports that no reset occurred.

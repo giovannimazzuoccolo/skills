@@ -47,6 +47,8 @@ skills/
 └── neuralyzer/
     ├── SKILL.md
     ├── README.md
+    ├── agents/
+    │   └── openai.yaml
     ├── scripts/
     │   └── neuralyzer
     └── references/

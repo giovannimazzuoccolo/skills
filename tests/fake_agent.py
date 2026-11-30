@@ -2,6 +2,7 @@
 
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -29,6 +30,15 @@ def main():
     if os.environ.get("FAKE_AGENT_FAIL_GENERATION") == str(generation):
         record({"kind": "exit", "generation": generation, "returncode": 7})
         return 7
+    if os.environ.get("FAKE_AGENT_SPAWN_DESCENDANT") == "1" and generation == 0:
+        descendant = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import signal,time; signal.signal(signal.SIGINT, signal.SIG_IGN); time.sleep(60)",
+            ]
+        )
+        Path(os.environ["FAKE_AGENT_DESCENDANT_FILE"]).write_text(str(descendant.pid))
     exit_generation = os.environ.get("FAKE_AGENT_EXIT_GENERATION")
     if exit_generation == str(generation):
         time.sleep(float(os.environ.get("FAKE_AGENT_EXIT_DELAY", "0.1")))
@@ -39,4 +49,7 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        raise SystemExit(0)

@@ -1,3 +1,4 @@
+import hashlib
 import importlib.machinery
 import importlib.util
 import json
@@ -106,7 +107,7 @@ class HarnessAdapterTests(unittest.TestCase):
             (
                 "opencode",
                 "provider/model",
-                ["opencode", "--standalone", "--model", "provider/model", "--prompt", prompt],
+                ["opencode", "mini", "--standalone", "--model", "provider/model", "--prompt", prompt],
             ),
             ("pi", "sonnet", ["pi", "--model", "sonnet", prompt]),
         )
@@ -119,6 +120,19 @@ class HarnessAdapterTests(unittest.TestCase):
         config = self.mod.parse_run_args(["claude"])
         self.assertEqual(config.harness, "claude")
         self.assertIsNone(config.model)
+
+    def test_builds_initial_commands_without_prompt(self):
+        self.assertEqual(self.mod.build_initial_command(self.mod.RunConfig("claude")), ["claude"])
+        self.assertEqual(
+            self.mod.build_initial_command(self.mod.RunConfig("opencode", "provider/model")),
+            ["opencode", "mini", "--standalone", "--model", "provider/model"],
+        )
+
+    def test_rejects_windows_shell_metacharacters_in_model(self):
+        for model in ("sonnet&calc", "sonnet|whoami", "sonnet>out", "sonnet^", "sonnet%PATH%", "sonnet!x"):
+            with self.subTest(model=model):
+                with self.assertRaises(self.mod.NeuralyzerError):
+                    self.mod.parse_run_args(["claude", "--model", model])
 
     def test_unsupported_harness_returns_supported_list_and_exit_code(self):
         with self.assertRaises(self.mod.NeuralyzerError) as caught:
@@ -212,15 +226,32 @@ class SupervisorIntegrationTests(unittest.TestCase):
 
     def write_memory_and_request(self, state_dir, generation=0):
         memory_path = state_dir / "memory.md"
-        self.mod.atomic_write(memory_path, VALID_MEMORY)
-        request = {
-            "session_id": state_dir.name,
-            "generation": generation,
-            "memory_path": str(memory_path.absolute()),
-            "safe_to_reset": True,
-        }
-        self.mod.atomic_write(state_dir / "request.json", json.dumps(request))
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "request", "--memory", "-"],
+            input=VALID_MEMORY,
+            env=self.supervised_env(state_dir, generation),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return memory_path
+
+    def supervised_env(self, state_dir, generation=0, agent="claude"):
+        self.mod.atomic_write(
+            state_dir / "supervisor.json",
+            json.dumps({"pid": os.getpid(), "harness": agent}),
+        )
+        env = os.environ.copy()
+        env.update(
+            {
+                "NEURALYZER_SUPERVISED": "1",
+                "NEURALYZER_STATE_DIR": str(state_dir),
+                "NEURALYZER_SESSION_ID": state_dir.name,
+                "NEURALYZER_AGENT": agent,
+                "NEURALYZER_GENERATION": str(generation),
+            }
+        )
+        return env
 
     def test_valid_request_restarts_with_new_generation_and_memory_prompt(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -228,7 +259,9 @@ class SupervisorIntegrationTests(unittest.TestCase):
             process, events, _ = self.start_supervisor(root)
             first = self.read_events(events)[0]
             state_dir = Path(first["state_dir"])
-            memory_path = self.write_memory_and_request(state_dir)
+            self.write_memory_and_request(state_dir)
+            request = json.loads((state_dir / "request.json").read_text())
+            snapshot = Path(request["memory_path"])
             stdout, stderr = process.communicate(timeout=5)
             self.assertEqual(process.returncode, 0, stdout + stderr)
             recorded = self.read_events(events)
@@ -236,7 +269,7 @@ class SupervisorIntegrationTests(unittest.TestCase):
             self.assertEqual([event["generation"] for event in starts], [0, 1])
             self.assertEqual(starts[0]["argv"], [])
             self.assertEqual(starts[1]["supervised"], "1")
-            self.assertIn(str(memory_path.absolute()), starts[1]["argv"][-1])
+            self.assertIn(str(snapshot.absolute()), starts[1]["argv"][-1])
             self.assertFalse(state_dir.exists())
 
     def test_stale_request_is_ignored(self):
@@ -248,7 +281,11 @@ class SupervisorIntegrationTests(unittest.TestCase):
             )
             first = self.read_events(events)[0]
             state_dir = Path(first["state_dir"])
-            self.write_memory_and_request(state_dir, generation=99)
+            self.write_memory_and_request(state_dir)
+            request_path = state_dir / "request.json"
+            request = json.loads(request_path.read_text())
+            request["generation"] = 99
+            self.mod.atomic_write(request_path, json.dumps(request))
             stdout, stderr = process.communicate(timeout=5)
             self.assertEqual(process.returncode, 0, stdout + stderr)
             starts = [event for event in self.read_events(events) if event["kind"] == "start"]
@@ -275,9 +312,7 @@ class SupervisorIntegrationTests(unittest.TestCase):
             self.mod.write_generation(state_dir, 2)
             memory_path = state_dir / "memory.md"
             self.mod.atomic_write(memory_path, VALID_MEMORY)
-            env = os.environ.copy()
-            env["NEURALYZER_STATE_DIR"] = str(state_dir)
-            env["NEURALYZER_SESSION_ID"] = state_dir.name
+            env = self.supervised_env(state_dir, 2)
             result = subprocess.run(
                 [sys.executable, str(SCRIPT), "request", "--memory", str(memory_path)],
                 env=env,
@@ -294,8 +329,7 @@ class SupervisorIntegrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp) / "session456"
             state_dir.mkdir()
-            env = os.environ.copy()
-            env["NEURALYZER_STATE_DIR"] = str(state_dir)
+            env = self.supervised_env(state_dir)
             result = subprocess.run(
                 [sys.executable, str(SCRIPT), "request", "--memory", "-"],
                 input=VALID_MEMORY,
@@ -306,6 +340,115 @@ class SupervisorIntegrationTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual((state_dir / "memory.md").read_text(), VALID_MEMORY)
             self.assertTrue((state_dir / "request.json").exists())
+
+    def test_unsupervised_request_is_rejected_before_writing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "session789"
+            state_dir.mkdir()
+            env = os.environ.copy()
+            env["NEURALYZER_STATE_DIR"] = str(state_dir)
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "request", "--memory", "-"],
+                input=VALID_MEMORY,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("NEURALYZER_RESET_UNAVAILABLE", result.stderr)
+            self.assertFalse((state_dir / "memory.md").exists())
+            self.assertFalse((state_dir / "request.json").exists())
+
+    def test_invalid_stdin_preserves_previous_valid_memory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "session790"
+            state_dir.mkdir()
+            memory_path = state_dir / "memory.md"
+            self.mod.atomic_write(memory_path, VALID_MEMORY)
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "request", "--memory", "-"],
+                input="# Project Memory\n\n## Objective\nBroken",
+                env=self.supervised_env(state_dir),
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(memory_path.read_text(), VALID_MEMORY)
+            self.assertFalse((state_dir / "request.json").exists())
+
+    def test_duplicate_request_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "session791"
+            state_dir.mkdir()
+            env = self.supervised_env(state_dir)
+            command = [sys.executable, str(SCRIPT), "request", "--memory", "-"]
+            first = subprocess.run(command, input=VALID_MEMORY, env=env, capture_output=True, text=True)
+            second = subprocess.run(command, input=VALID_MEMORY, env=env, capture_output=True, text=True)
+            self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+            self.assertNotEqual(second.returncode, 0)
+            self.assertIn("IN_FLIGHT", second.stderr)
+
+    def test_request_uses_immutable_snapshot_and_hash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "session792"
+            state_dir.mkdir()
+            self.write_memory_and_request(state_dir)
+            request = json.loads((state_dir / "request.json").read_text())
+            snapshot = Path(request["memory_path"])
+            self.assertNotEqual(snapshot.name, "memory.md")
+            self.assertTrue(snapshot.exists())
+            self.assertEqual(
+                request["memory_hash"],
+                hashlib.sha256(snapshot.read_bytes()).hexdigest(),
+            )
+            self.assertIn("created_at", request)
+            self.assertIn("request_id", request)
+
+    def test_malformed_request_is_ignored_without_crashing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            process, events, _ = self.start_supervisor(
+                root,
+                {"FAKE_AGENT_EXIT_GENERATION": "0", "FAKE_AGENT_EXIT_DELAY": "0.4"},
+            )
+            state_dir = Path(self.read_events(events)[0]["state_dir"])
+            self.mod.atomic_write(state_dir / "request.json", "[]")
+            stdout, stderr = process.communicate(timeout=5)
+            self.assertEqual(process.returncode, 0, stdout + stderr)
+            starts = [event for event in self.read_events(events) if event["kind"] == "start"]
+            self.assertEqual([event["generation"] for event in starts], [0])
+
+    def test_missing_replacement_executable_rolls_back(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            process, events, _ = self.start_supervisor(root)
+            state_dir = Path(self.read_events(events)[0]["state_dir"])
+            self.write_memory_and_request(state_dir)
+            (root / "bin" / "claude").unlink()
+            stdout, stderr = process.communicate(timeout=5)
+            self.assertNotEqual(process.returncode, 0)
+            self.assertNotIn("Traceback", stderr)
+            self.assertEqual(self.mod.read_generation(state_dir), 0)
+            self.assertTrue((state_dir / "memory.md").exists())
+
+    def test_descendant_is_terminated_before_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            descendant_file = root / "descendant.pid"
+            process, events, _ = self.start_supervisor(
+                root,
+                {
+                    "FAKE_AGENT_SPAWN_DESCENDANT": "1",
+                    "FAKE_AGENT_DESCENDANT_FILE": str(descendant_file),
+                },
+            )
+            state_dir = Path(self.read_events(events)[0]["state_dir"])
+            self.write_memory_and_request(state_dir)
+            stdout, stderr = process.communicate(timeout=5)
+            self.assertEqual(process.returncode, 0, stdout + stderr)
+            descendant_pid = int(descendant_file.read_text())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(descendant_pid, 0)
 
 
 class SkillContentTests(unittest.TestCase):
@@ -325,6 +468,10 @@ class SkillContentTests(unittest.TestCase):
         text = (self.skill_dir / "SKILL.md").read_text()
         self.assertIn("scripts/neuralyzer", text)
         self.assertIn("references/memory-template.md", text)
+
+    def test_codex_sidecar_disables_implicit_invocation(self):
+        text = (self.skill_dir / "agents" / "openai.yaml").read_text()
+        self.assertIn("allow_implicit_invocation: false", text)
 
     def test_memory_template_contains_all_required_headings(self):
         text = (self.skill_dir / "references" / "memory-template.md").read_text()
