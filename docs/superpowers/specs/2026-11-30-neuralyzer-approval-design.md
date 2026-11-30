@@ -43,7 +43,7 @@ The AI automatically constructs a concise replacement memory, presents it for in
 ## Terminal Ownership
 
 - POSIX children currently use `start_new_session=True`, which creates a session but does not acquire the controlling terminal or foreground process group.
-- Replace this with a child-side `setsid` + `TIOCSCTTY` + `tcsetpgrp` setup when stdin is a TTY.
+- When stdin is a TTY, keep the child in the supervisor's session, move it into its own process group with `setpgrp`, and explicitly grant it the terminal foreground with `tcsetpgrp`.
 - Capture and restore the original foreground process group on reset and supervisor exit.
 - Keep non-TTY behavior for tests and headless execution.
 - Add a PTY integration test proving the fresh agent owns the foreground process group and receives interactive input.

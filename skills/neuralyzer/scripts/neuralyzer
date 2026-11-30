@@ -110,6 +110,15 @@ def write_generation(state_dir: Path, generation: int) -> None:
     atomic_write(state_dir / "generation", f"{generation}\n")
 
 
+def posix_terminal_child_setup() -> None:
+    signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+    os.setpgrp()
+    try:
+        os.tcsetpgrp(0, os.getpgrp())
+    except OSError:
+        pass
+
+
 def process_alive(pid: int) -> bool:
     if pid <= 0:
         return False
@@ -286,6 +295,12 @@ class Supervisor:
         self.state_dir = state_dir
         self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.cwd = Path.cwd()
+        self.original_pgid: int | None = None
+        if os.name == "posix" and sys.stdin.isatty():
+            try:
+                self.original_pgid = os.tcgetpgrp(0)
+            except OSError:
+                pass
         self.generation = read_generation(state_dir)
         self.child: subprocess.Popen | None = None
         self.pgid: int | None = None
@@ -324,6 +339,8 @@ class Supervisor:
             kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
             if executable.lower().endswith(".cmd"):
                 actual = ["cmd.exe", "/d", "/s", "/c", windows_shell_command(actual)]
+        elif sys.stdin.isatty():
+            kwargs["preexec_fn"] = posix_terminal_child_setup
         else:
             kwargs["start_new_session"] = True
         child = subprocess.Popen(actual, cwd=self.cwd, env=self.environment(generation), **kwargs)
@@ -386,6 +403,15 @@ class Supervisor:
             time.sleep(0.02)
         return not self.posix_group_exists(pgid)
 
+    def restore_terminal(self) -> None:
+        if self.original_pgid is None or not sys.stdin.isatty():
+            return
+        signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+        try:
+            os.tcsetpgrp(0, self.original_pgid)
+        except OSError:
+            pass
+
     def interrupt_child(self) -> None:
         child = self.child
         if os.name == "nt":
@@ -416,6 +442,7 @@ class Supervisor:
                         break
             if child is not None:
                 self.wait_for_exit(0.2)
+        self.restore_terminal()
         self.child = None
         self.pgid = None
 
@@ -573,6 +600,7 @@ class Supervisor:
                 if returncode is not None:
                     self.log("agent_exited", returncode=returncode, generation=self.generation)
                     self.child = None
+                    self.restore_terminal()
                     shutil.rmtree(self.state_dir, ignore_errors=True)
                     return returncode
             time.sleep(0.05)

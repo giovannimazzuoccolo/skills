@@ -729,6 +729,112 @@ class SupervisorIntegrationTests(unittest.TestCase):
                 os.kill(descendant_pid, 0)
 
 
+@unittest.skipUnless(os.name == "posix", "POSIX PTY test")
+class TerminalIntegrationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load_neuralyzer()
+
+    def read_events(self, path):
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+    def wait_for(self, path, predicate, timeout=5.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            events = self.read_events(path)
+            if predicate(events):
+                return events
+            time.sleep(0.02)
+        self.fail(f"Timed out waiting for PTY events in {path}")
+
+    def test_fresh_agent_owns_terminal_and_receives_input(self):
+        import pty
+        import signal
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            fake = bin_dir / "claude"
+            shutil.copy2(Path(__file__).with_name("fake_agent.py"), fake)
+            fake.chmod(0o755)
+            events = root / "events.jsonl"
+            env = os.environ.copy()
+            env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+            env["FAKE_AGENT_EVENT_FILE"] = str(events)
+            env["FAKE_AGENT_EXIT_GENERATION"] = "1"
+            env["FAKE_AGENT_EXIT_DELAY"] = "0.2"
+            env["FAKE_AGENT_READ_LINE_GENERATION"] = "1"
+            pid, master = pty.fork()
+            if pid == 0:
+                os.execvpe(sys.executable, [sys.executable, str(SCRIPT), "run", "claude"], env)
+            try:
+                self.wait_for(events, lambda items: any(item.get("kind") == "start" for item in items))
+                state_dir = Path(self.read_events(events)[0]["state_dir"])
+                request_env = os.environ.copy()
+                request_env.update(
+                    {
+                        "NEURALYZER_SUPERVISED": "1",
+                        "NEURALYZER_STATE_DIR": str(state_dir),
+                        "NEURALYZER_SESSION_ID": state_dir.name,
+                        "NEURALYZER_AGENT": "claude",
+                        "NEURALYZER_GENERATION": "0",
+                    }
+                )
+                proposal = subprocess.run(
+                    [sys.executable, str(SCRIPT), "propose", "--memory", "-"],
+                    input=VALID_MEMORY,
+                    env=request_env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(proposal.returncode, 0, proposal.stdout + proposal.stderr)
+                draft_id = proposal.stdout.strip().split()[1]
+                approval = subprocess.run(
+                    [sys.executable, str(SCRIPT), "approve", "--draft", draft_id],
+                    env=request_env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(approval.returncode, 0, approval.stdout + approval.stderr)
+                self.wait_for(
+                    events,
+                    lambda items: any(item.get("kind") == "start" and item.get("generation") == 1 for item in items),
+                )
+                os.write(master, b"hello from terminal\n")
+                recorded = self.wait_for(
+                    events,
+                    lambda items: any(item.get("kind") == "input" and item.get("generation") == 1 for item in items),
+                )
+                deadline = time.time() + 5
+                while time.time() < deadline:
+                    waited, _ = os.waitpid(pid, os.WNOHANG)
+                    if waited == pid:
+                        break
+                    time.sleep(0.02)
+                else:
+                    self.fail("PTY supervisor did not exit")
+                starts = [item for item in recorded if item.get("kind") == "start"]
+                fresh = starts[1]
+                self.assertTrue(fresh["stdin_tty"])
+                self.assertEqual(fresh["pgrp"], fresh["foreground_pgid"])
+                self.assertEqual(
+                    next(item["line"] for item in recorded if item.get("kind") == "input"),
+                    "hello from terminal",
+                )
+            finally:
+                try:
+                    os.close(master)
+                except OSError:
+                    pass
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+
 class SkillContentTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
