@@ -290,6 +290,65 @@ class SupervisorIntegrationTests(unittest.TestCase):
             self.assertEqual(request["session_id"], state_dir.name)
             self.assertTrue(request["safe_to_reset"])
 
+    def test_request_command_accepts_memory_from_stdin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "session456"
+            state_dir.mkdir()
+            env = os.environ.copy()
+            env["NEURALYZER_STATE_DIR"] = str(state_dir)
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "request", "--memory", "-"],
+                input=VALID_MEMORY,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual((state_dir / "memory.md").read_text(), VALID_MEMORY)
+            self.assertTrue((state_dir / "request.json").exists())
+
+
+class SkillContentTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.root = Path(__file__).parents[1]
+        cls.skill_dir = cls.root / "skills" / "neuralyzer"
+
+    def test_skill_frontmatter_is_explicit_only(self):
+        text = (self.skill_dir / "SKILL.md").read_text()
+        self.assertIn("name: neuralyzer", text)
+        self.assertIn("disable-model-invocation: true", text)
+        self.assertIn("opencode/autoinvoke: false", text)
+        self.assertIn("description: Use when", text)
+
+    def test_skill_reports_template_and_script_paths(self):
+        text = (self.skill_dir / "SKILL.md").read_text()
+        self.assertIn("scripts/neuralyzer", text)
+        self.assertIn("references/memory-template.md", text)
+
+    def test_memory_template_contains_all_required_headings(self):
+        text = (self.skill_dir / "references" / "memory-template.md").read_text()
+        for heading in (
+            "Objective",
+            "Current State",
+            "Architecture",
+            "Decisions",
+            "Constraints",
+            "Open Issues",
+            "Next Steps",
+            "References",
+        ):
+            with self.subTest(heading=heading):
+                self.assertIn(f"## {heading}", text)
+
+    def test_root_readme_lists_neuralyzer_and_install_command(self):
+        text = (self.root / "README.md").read_text()
+        self.assertIn("neuralyzer", text.lower())
+        self.assertIn(
+            "npx skills add giovannimazzuoccolo/skills --skill neuralyzer",
+            text,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

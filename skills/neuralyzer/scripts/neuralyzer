@@ -332,12 +332,17 @@ class Supervisor:
             time.sleep(0.05)
 
 
-def request_command(memory_path: Path) -> int:
+def request_command(memory_value: str) -> int:
     state_dir_value = os.environ.get("NEURALYZER_STATE_DIR")
     if not state_dir_value:
         print("NEURALYZER_RESET_UNAVAILABLE: NEURALYZER_STATE_DIR is not set", file=sys.stderr)
         return 1
     state_dir = Path(state_dir_value)
+    if memory_value == "-":
+        memory_path = state_dir / "memory.md"
+        atomic_write(memory_path, sys.stdin.read())
+    else:
+        memory_path = Path(memory_value)
     errors = validate_memory(memory_path.read_text(encoding="utf-8"))
     if errors:
         for error in errors:
@@ -382,7 +387,7 @@ def main(argv: Sequence[str]) -> int:
         if len(argv) != 3 or argv[1] != "--memory":
             print("Usage: neuralyzer request --memory <memory-file>", file=sys.stderr)
             return 2
-        return request_command(Path(argv[2]))
+        return request_command(argv[2])
     print(f"NEURALYZER_UNKNOWN_COMMAND: {command}", file=sys.stderr)
     return 2
 

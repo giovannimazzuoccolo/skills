@@ -8,6 +8,7 @@ Small, sharp skills that help AI coding agents think before they build—and fin
 | --- | --- |
 | 🚿 [`cold-shower`](skills/cold-shower/SKILL.md) | A quick reality check before you build: is it worth the maintenance? |
 | 📎 [`what-macgyver-will-do`](skills/what-macgyver-will-do/SKILL.md) | Turns dead ends into next steps using what you already have. |
+| 🧠⚡ [`neuralyzer`](skills/neuralyzer/SKILL.md) | Genuinely resets supported agent sessions with a clean, verified memory. |
 
 ## ⚡ Install
 
@@ -22,9 +23,10 @@ Want just one? Install it globally for OpenCode:
 ```bash
 npx skills add giovannimazzuoccolo/skills --skill cold-shower -g -a opencode
 npx skills add giovannimazzuoccolo/skills --skill what-macgyver-will-do -g -a opencode
+npx skills add giovannimazzuoccolo/skills --skill neuralyzer -g -a opencode
 ```
 
-Or take both:
+Or take all three:
 
 ```bash
 npx skills add giovannimazzuoccolo/skills --skill '*' -g -a opencode
@@ -40,8 +42,15 @@ Browse the catalog on [skills.sh](https://skills.sh/giovannimazzuoccolo/skills).
 skills/
 ├── cold-shower/
 │   └── SKILL.md
-└── what-macgyver-will-do/
-    └── SKILL.md
+├── what-macgyver-will-do/
+│   └── SKILL.md
+└── neuralyzer/
+    ├── SKILL.md
+    ├── README.md
+    ├── scripts/
+    │   └── neuralyzer
+    └── references/
+        └── memory-template.md
 ```
 
 ## 📄 License
