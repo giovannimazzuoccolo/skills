@@ -666,16 +666,17 @@ class SupervisorIntegrationTests(unittest.TestCase):
             root = Path(tmp)
             process, events, _ = self.start_supervisor(root, {"FAKE_AGENT_FAIL_GENERATION": "1"})
             state_dir = Path(self.read_events(events)[0]["state_dir"])
-            draft_id, _ = self.propose_draft(state_dir)
+            draft_id, env = self.propose_draft(state_dir)
+            draft_path = state_dir / "drafts" / f"{draft_id}.md"
+            digest = hashlib.sha256(draft_path.read_bytes()).hexdigest()
+            snapshot = state_dir / f"memory.0.{digest}.md"
             approval = subprocess.run(
                 [sys.executable, str(SCRIPT), "approve", "--draft", draft_id],
-                env=self.supervised_env(state_dir),
+                env=env,
                 capture_output=True,
                 text=True,
             )
             self.assertEqual(approval.returncode, 0, approval.stdout + approval.stderr)
-            request = json.loads((state_dir / "request.json").read_text())
-            snapshot = Path(request["memory_path"])
             stdout, stderr = process.communicate(timeout=5)
             self.assertNotEqual(process.returncode, 0, stdout + stderr)
             self.assertTrue((state_dir / "drafts" / f"{draft_id}.md").exists())
