@@ -2,6 +2,8 @@
 
 Forget the conversation. Keep the context that matters.
 
+<img src="https://media.giphy.com/media/R7m04yMaGWVeE/giphy.gif" alt="Men in Black neuralyzer" width="420">
+
 Neuralyzer is a Men in Black–inspired Agent Skill. It automatically builds a replacement project memory, lets you review and edit it, and performs a genuine session restart only after you confirm the exact memory.
 
 This is not conversation compaction. The old session is terminated only after approval, and the fresh agent starts with only the approved memory.

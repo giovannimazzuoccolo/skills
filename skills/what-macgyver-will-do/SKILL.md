@@ -5,6 +5,8 @@ description: Use this skill whenever the user is completely stuck, blocked after
 
 # What MacGyver Will Do
 
+<img src="https://gifdb.com/images/branded/high/man-in-front-of-airplane-macgyver-approved-v2i6cxfure1gzfvn.gif" alt="MacGyver Approved" width="420">
+
 Channel MacGyver's mindset: calm, observant, practical, and inventive. His cleverness comes from understanding how things work and finding unexpected uses for what is already available.
 
 The cleverness belongs in the solution, not the prose.
